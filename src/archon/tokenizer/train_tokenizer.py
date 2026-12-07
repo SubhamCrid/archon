@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import tempfile
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -23,6 +24,24 @@ from archon.protocol import (
 ARCHON_PRETOKENIZE_REGEX = (
     r" ?[\p{L}\p{M}]+| ?\p{N}{1,3}| ?[^\s\p{L}\p{M}\p{N}]+|\s+(?!\S)|\s+"
 )
+
+MAX_TOKENIZER_LINE_CHARS = 16_384
+
+
+def chunk_text_for_tokenizer(text: str, max_chars: int = MAX_TOKENIZER_LINE_CHARS) -> Iterator[str]:
+    """Split oversized lines (e.g. minified JSON) cleanly so Rust BPE stack never overflows."""
+    cleaned = text.replace("\r\n", "\n").replace("\r", "\n")
+    for raw_line in cleaned.split("\n"):
+        line = raw_line.strip()
+        if not line:
+            continue
+        if len(line) <= max_chars:
+            yield line
+        else:
+            for start in range(0, len(line), max_chars):
+                piece = line[start : start + max_chars].strip()
+                if piece:
+                    yield piece
 
 
 def compute_byte_budgets(mix: dict[str, float], target_bytes: int) -> dict[str, int]:
@@ -51,6 +70,10 @@ def iter_byte_balanced_corpus(
     total_yielded = 0
     for bucket, byte_cap in budgets.items():
         bucket_bytes = 0
+        print(
+            f"[tokenizer] Streaming {bucket} (target={byte_cap / (1024 * 1024):.1f} MiB)...",
+            flush=True,
+        )
         for text in iter_bucket_texts(
             bucket=bucket,
             hf_token=hf_token,
@@ -66,6 +89,10 @@ def iter_byte_balanced_corpus(
                 break
         if bucket_bytes == 0:
             raise RuntimeError(f"Zero UTF-8 bytes yielded for tokenizer bucket {bucket!r}")
+        print(
+            f"[tokenizer] Collected {bucket}: {bucket_bytes / (1024 * 1024):.1f} MiB",
+            flush=True,
+        )
 
     if total_yielded == 0:
         raise RuntimeError("Tokenizer corpus stream yielded zero bytes.")
@@ -96,6 +123,7 @@ def train_bpe_tokenizer(
     min_frequency: int = 2,
 ) -> Path:
     """Train and save a Byte-Level BPE tokenizer + HF `tokenizer_config.json`."""
+    os.environ.setdefault("RUST_MIN_STACK", str(128 * 1024 * 1024))
     from tokenizers import Regex, Tokenizer, decoders, models, normalizers, pre_tokenizers, trainers
 
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -121,7 +149,29 @@ def train_bpe_tokenizer(
         special_tokens=list(SPECIAL_TOKENS),
         initial_alphabet=pre_tokenizers.ByteLevel.alphabet(),
     )
-    tokenizer.train_from_iterator(corpus_iter, trainer=trainer)
+
+    # Materialize corpus to a temporary UTF-8 file first so Rust BPE trains from disk
+    # without crossing Python generator / pyarrow / aiohttp GIL boundaries.
+    with tempfile.NamedTemporaryFile(
+        mode="w",
+        encoding="utf-8",
+        suffix=".txt",
+        prefix="archon_tok_corpus_",
+        dir="/tmp" if Path("/tmp").exists() else None,
+        delete=False,
+    ) as tmp_f:
+        tmp_path = Path(tmp_f.name)
+        for doc in corpus_iter:
+            for line in chunk_text_for_tokenizer(doc):
+                tmp_f.write(line)
+                tmp_f.write("\n")
+
+    try:
+        print(f"[tokenizer] Training BPE on {tmp_path} ({tmp_path.stat().st_size / (1024 * 1024):.1f} MiB)...", flush=True)
+        tokenizer.train([str(tmp_path)], trainer=trainer)
+    finally:
+        if tmp_path.exists():
+            tmp_path.unlink()
 
     tok_path = output_dir / "tokenizer.json"
     tokenizer.save(str(tok_path))
@@ -191,10 +241,10 @@ def main() -> None:
         vocab_size=int(cfg["vocab_size"]),
         min_frequency=int(cfg["min_frequency"]),
     )
-    print(f"Saved Archon tokenizer to {out}")
+    print(f"Saved Archon tokenizer to {out}", flush=True)
     if args.hf_repo:
         upload_tokenizer_to_hf(args.output_dir, hf_repo=args.hf_repo, hf_token=args.hf_token)
-        print(f"Uploaded tokenizer artifacts to {args.hf_repo}/tokenizer/")
+        print(f"Uploaded tokenizer artifacts to {args.hf_repo}/tokenizer/", flush=True)
 
 
 if __name__ == "__main__":

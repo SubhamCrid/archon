@@ -54,6 +54,8 @@ def build_pip_install_cmd(
         raise ValueError(f"Unknown bootstrap mode {mode!r}. Choices: {sorted(MODE_PACKAGES)}")
 
     exe = python_exe or sys.executable
+    if mode == "data":
+        return [exe, "-m", "pip", "install", "-q", "--upgrade", *MODE_PACKAGES[mode], "pyarrow>=18.0.0"]
     cmd = [exe, "-m", "pip", "install", "-q", "--upgrade-strategy", "only-if-needed"]
     if constraints_file is not None:
         cmd.extend(["-c", str(constraints_file)])

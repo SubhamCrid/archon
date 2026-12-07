@@ -12,11 +12,15 @@ Features:
 from __future__ import annotations
 
 import argparse
+import faulthandler
 import json
 import os
+import sys
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
+
+faulthandler.enable(file=sys.stderr, all_threads=True)
 
 from archon.config import load_yaml_config
 from archon.data.pack_shards import (
@@ -331,7 +335,7 @@ def main() -> None:
         buckets = [(args.bucket, default_single)]
 
     for bucket_name, bucket_tokens in buckets:
-        print(f"=== Preparing bucket={bucket_name} target_tokens={bucket_tokens:,} ===")
+        print(f"=== Preparing bucket={bucket_name} target_tokens={bucket_tokens:,} ===", flush=True)
         train_m, val_m = prepare_bucket(
             bucket=bucket_name,
             tokenizer_path=args.tokenizer,
@@ -344,8 +348,8 @@ def main() -> None:
             use_json_fallback=args.use_json_fallback,
             delete_after_upload=not args.keep_local,
         )
-        print(f"Train manifest: {train_m}")
-        print(f"Val manifest:   {val_m}")
+        print(f"Train manifest: {train_m}", flush=True)
+        print(f"Val manifest:   {val_m}", flush=True)
 
 
 if __name__ == "__main__":
