@@ -1,0 +1,81 @@
+"""Pure-NumPy/Python tests for WSD schedule, segment-reset RoPE, chunked CE, and bootstrap."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+
+from archon.config import load_yaml_config
+from archon.data.pack_shards import compute_segment_ids
+from archon.model.transformer import compute_segment_positions_np
+from archon.train.losses import chunked_cross_entropy_np
+from archon.train.pretrain import build_wsd_plan, compute_wsd_lr
+from scripts.kaggle_bootstrap import build_pip_install_cmd
+
+
+def test_wsd_schedule_pilot_and_full_20b() -> None:
+    pretrain_cfg = load_yaml_config(Path("F:/projects/AI/archon/configs/archon_150m.yaml"))["pretrain"]
+
+    full_plan = build_wsd_plan(pretrain_cfg, mode="full-20b", num_chips=8)
+    assert full_plan.tokens_per_step == 524_288
+    assert full_plan.warmup_steps == 2000
+    assert full_plan.stage1_tokens == 16_000_000_000
+
+    assert compute_wsd_lr(0, full_plan) < full_plan.peak_lr
+    assert abs(compute_wsd_lr(1999, full_plan) - full_plan.peak_lr) < 1e-12
+    assert abs(compute_wsd_lr(2500, full_plan) - full_plan.peak_lr) < 1e-12
+    assert abs(compute_wsd_lr(full_plan.total_steps, full_plan) - full_plan.min_lr) < 1e-12
+
+    pilot_plan = build_wsd_plan(pretrain_cfg, mode="pilot-3b", num_chips=8)
+    assert pilot_plan.target_tokens == 3_000_000_000
+    assert pilot_plan.stage1_tokens == 2_400_000_000
+    assert pilot_plan.stable_until_steps < pilot_plan.total_steps
+
+
+def test_segment_reset_rope_positions() -> None:
+    eos = 2
+    tokens = np.array(
+        [
+            [1, 10, 11, eos, 1, 20, eos, 1, 30, 31],
+            [1, 40, eos, 1, 50, 51, 52, eos, 1, 60],
+        ],
+        dtype=np.uint16,
+    )
+    seg_ids = compute_segment_ids(tokens, eos_id=eos)
+    positions = compute_segment_positions_np(seg_ids)
+
+    assert positions[0].tolist() == [0, 1, 2, 3, 0, 1, 2, 0, 1, 2]
+    assert positions[1].tolist() == [0, 1, 2, 0, 1, 2, 3, 4, 0, 1]
+
+
+def test_chunked_cross_entropy_matches_full_vocab_softmax() -> None:
+    rng = np.random.default_rng(7)
+    bsz, seq_len, d_model, vocab = 2, 7, 16, 37
+    hidden = rng.normal(size=(bsz, seq_len, d_model)).astype(np.float32)
+    embed = rng.normal(size=(vocab, d_model)).astype(np.float32)
+    targets = rng.integers(0, vocab, size=(bsz, seq_len), dtype=np.int32)
+    mask = np.ones((bsz, seq_len), dtype=np.float32)
+    mask[0, 3] = 0.0
+    mask[1, 6] = 0.0
+
+    # Exact reference full logits cross-entropy
+    logits = hidden @ embed.T
+    logits = logits - np.max(logits, axis=-1, keepdims=True)
+    log_probs = logits - np.log(np.sum(np.exp(logits), axis=-1, keepdims=True))
+    nll = -np.take_along_axis(log_probs, targets[..., None], axis=-1)[..., 0]
+    expected = float(np.sum(nll * mask) / np.sum(mask))
+
+    for chunk_size in (3, 4, 16):
+        actual = chunked_cross_entropy_np(hidden, targets, embed, chunk_size=chunk_size, loss_mask=mask)
+        assert abs(actual - expected) < 1e-6
+
+
+def test_kaggle_bootstrap_never_installs_jax_tpu(tmp_path: Path) -> None:
+    pin_file = tmp_path / "pins.txt"
+    cmd = build_pip_install_cmd("tpu", constraints_file=pin_file)
+    joined = " ".join(cmd)
+    assert "jax[tpu]" not in joined
+    assert "libtpu" not in joined
+    assert "-c" in cmd
+    assert "flax>=0.8.5" in cmd

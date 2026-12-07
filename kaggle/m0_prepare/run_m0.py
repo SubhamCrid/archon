@@ -1,0 +1,53 @@
+"""Kaggle CPU script kernel for Milestone M0 (Tokenizer + 3B/20B uint16 shards)."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import urllib.request
+from pathlib import Path
+
+BOOTSTRAP_URL = "https://raw.githubusercontent.com/SubhamCrid/archon/main/scripts/kaggle_bootstrap.py"
+HF_REPO = os.environ.get("ARCHON_HF_REPO", "SubhamCrid/archon-artifacts")
+M0_MODE = os.environ.get("ARCHON_M0_MODE", "pilot-3b")  # "pilot-3b" or "full-20b"
+USE_JSON_FALLBACK = os.environ.get("ARCHON_USE_JSON_FALLBACK", "0") == "1"
+
+
+def main() -> None:
+    bootstrap_path = Path("/tmp/kaggle_bootstrap.py")
+    urllib.request.urlretrieve(BOOTSTRAP_URL, bootstrap_path)
+
+    subprocess.run(
+        [sys.executable, str(bootstrap_path), "--mode", "data", "--hf-repo", HF_REPO],
+        check=True,
+    )
+
+    repo_dir = Path("/kaggle/working/archon")
+    cmd = [
+        sys.executable,
+        str(repo_dir / "scripts" / "kaggle_m0_prepare.py"),
+        "--config",
+        str(repo_dir / "configs" / "archon_150m.yaml"),
+        "--tokenizer",
+        "/tmp/archon_tokenizer/tokenizer.json",
+        "--output-dir",
+        "/tmp/archon_shards",
+        "--bucket",
+        "all",
+        "--hf-repo",
+        HF_REPO,
+        "--train-tokenizer",
+    ]
+    if M0_MODE == "pilot-3b":
+        cmd.append("--pilot-3b")
+    elif M0_MODE == "full-20b":
+        cmd.extend(["--target-tokens", "20000000000"])
+    if USE_JSON_FALLBACK:
+        cmd.append("--use-json-fallback")
+
+    subprocess.run(cmd, cwd=str(repo_dir), check=True)
+
+
+if __name__ == "__main__":
+    main()

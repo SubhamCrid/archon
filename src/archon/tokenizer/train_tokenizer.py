@@ -1,13 +1,15 @@
-"""Train Archon's 49,152-vocab Byte-Level BPE tokenizer on balanced corpora."""
+"""Train Archon's 49,152-vocab Byte-Level BPE tokenizer on UTF-8 byte-balanced corpora."""
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 from collections.abc import Iterator
 from pathlib import Path
 
 from archon.config import load_yaml_config
+from archon.data.pack_shards import iter_bucket_texts
 from archon.protocol import (
     BOS_TOKEN,
     EOS_TOKEN,
@@ -16,30 +18,57 @@ from archon.protocol import (
     build_jinja_chat_template,
 )
 
+# Keeps Devanagari combining marks (\p{M}: matras, virama, anusvara) bound to base letters (\p{L}),
+# splits numbers into 1-3 digit runs, and isolates punctuation/whitespace before ByteLevel(use_regex=False).
+ARCHON_PRETOKENIZE_REGEX = (
+    r" ?[\p{L}\p{M}]+| ?\p{N}{1,3}| ?[^\s\p{L}\p{M}\p{N}]+|\s+(?!\S)|\s+"
+)
 
-def iter_balanced_corpus(
+
+def compute_byte_budgets(mix: dict[str, float], target_bytes: int) -> dict[str, int]:
+    """Allocate a total UTF-8 byte budget proportionally across corpus buckets."""
+    if target_bytes <= 0:
+        raise ValueError("target_bytes must be positive")
+    total_weight = sum(float(w) for w in mix.values())
+    if total_weight <= 0:
+        raise ValueError("mix weights must sum to a positive value")
+    return {
+        bucket: max(1, int(round(target_bytes * (float(weight) / total_weight))))
+        for bucket, weight in mix.items()
+    }
+
+
+def iter_byte_balanced_corpus(
+    config_path: Path = Path("configs/archon_150m.yaml"),
+    target_bytes: int = 450 * 1024 * 1024,
     hf_token: str | None = None,
-    max_docs_per_bucket: int = 150_000,
+    use_json_fallback: bool = False,
 ) -> Iterator[str]:
-    """Stream a balanced English + Devanagari Hindi + Hinglish + Code/JSON sample."""
-    from datasets import load_dataset
+    """Stream a ~450 MB UTF-8 byte-balanced sample across all verified buckets."""
+    mix = {k: float(v) for k, v in load_yaml_config(config_path)["pretrain"]["mix"].items()}
+    budgets = compute_byte_budgets(mix, target_bytes)
 
-    sources: list[tuple[str, dict[str, str], str, int]] = [
-        ("HuggingFaceFW/fineweb-edu", {"name": "sample-10BT"}, "text", max_docs_per_bucket),
-        ("ai4bharat/sangraha", {"data_dir": "verified/hin"}, "text", max_docs_per_bucket),
-        ("Abhishekcr448/Hinglish-Everyday-Conversations-1M", {}, "text", max_docs_per_bucket // 2),
-        ("HuggingFaceTB/smollm-corpus", {"name": "python-edu"}, "text", max_docs_per_bucket // 2),
-        ("bigcode/starcoderdata", {"data_dir": "json"}, "content", max_docs_per_bucket // 2),
-    ]
-
-    for repo_id, kwargs, col, limit in sources:
-        ds = load_dataset(repo_id, split="train", streaming=True, token=hf_token, **kwargs)
-        for idx, row in enumerate(ds):
-            if idx >= limit:
+    total_yielded = 0
+    for bucket, byte_cap in budgets.items():
+        bucket_bytes = 0
+        for text in iter_bucket_texts(
+            bucket=bucket,
+            hf_token=hf_token,
+            use_json_fallback=use_json_fallback,
+        ):
+            encoded_len = len(text.encode("utf-8"))
+            if encoded_len == 0:
+                continue
+            yield text
+            bucket_bytes += encoded_len
+            total_yielded += encoded_len
+            if bucket_bytes >= byte_cap:
                 break
-            text = row.get(col)
-            if isinstance(text, str) and text.strip():
-                yield text
+        if bucket_bytes == 0:
+            raise RuntimeError(f"Zero UTF-8 bytes yielded for tokenizer bucket {bucket!r}")
+
+    if total_yielded == 0:
+        raise RuntimeError("Tokenizer corpus stream yielded zero bytes.")
 
 
 def iter_local_jsonl_or_txt(paths: list[Path]) -> Iterator[str]:
@@ -67,14 +96,23 @@ def train_bpe_tokenizer(
     min_frequency: int = 2,
 ) -> Path:
     """Train and save a Byte-Level BPE tokenizer + HF `tokenizer_config.json`."""
-    from tokenizers import Tokenizer, decoders, models, normalizers, pre_tokenizers, trainers
+    from tokenizers import Regex, Tokenizer, decoders, models, normalizers, pre_tokenizers, trainers
 
     output_dir.mkdir(parents=True, exist_ok=True)
 
     tokenizer = Tokenizer(models.BPE(unk_token=None))
     # NFC keeps Devanagari base + matra combinations canonical across sources.
     tokenizer.normalizer = normalizers.NFC()
-    tokenizer.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    tokenizer.pre_tokenizer = pre_tokenizers.Sequence(
+        [
+            pre_tokenizers.Split(
+                Regex(ARCHON_PRETOKENIZE_REGEX),
+                behavior="isolated",
+                invert=False,
+            ),
+            pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False),
+        ]
+    )
     tokenizer.decoder = decoders.ByteLevel()
 
     trainer = trainers.BpeTrainer(
@@ -105,12 +143,34 @@ def train_bpe_tokenizer(
     return tok_path
 
 
+def upload_tokenizer_to_hf(
+    output_dir: Path,
+    hf_repo: str,
+    hf_token: str | None = None,
+) -> None:
+    """Upload `tokenizer.json` and `tokenizer_config.json` to `tokenizer/` on HF Hub."""
+    from huggingface_hub import HfApi
+
+    api = HfApi(token=hf_token)
+    for filename in ("tokenizer.json", "tokenizer_config.json"):
+        local_path = output_dir / filename
+        if local_path.exists():
+            api.upload_file(
+                path_or_fileobj=str(local_path),
+                path_in_repo=f"tokenizer/{filename}",
+                repo_id=hf_repo,
+                repo_type="dataset",
+            )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Train Archon's 49k BPE tokenizer.")
     parser.add_argument("--config", type=Path, default=Path("configs/archon_150m.yaml"))
     parser.add_argument("--output-dir", type=Path, default=Path("artifacts/tokenizer"))
-    parser.add_argument("--max-docs", type=int, default=150_000)
-    parser.add_argument("--hf-token", type=str, default=None)
+    parser.add_argument("--target-mb", type=int, default=450, help="UTF-8 corpus size in MiB.")
+    parser.add_argument("--hf-token", type=str, default=os.environ.get("HF_TOKEN"))
+    parser.add_argument("--hf-repo", type=str, default=os.environ.get("ARCHON_HF_REPO"))
+    parser.add_argument("--use-json-fallback", action="store_true")
     parser.add_argument("--local-files", type=Path, nargs="*", default=None)
     args = parser.parse_args()
 
@@ -118,7 +178,12 @@ def main() -> None:
     corpus = (
         iter_local_jsonl_or_txt(args.local_files)
         if args.local_files
-        else iter_balanced_corpus(hf_token=args.hf_token, max_docs_per_bucket=args.max_docs)
+        else iter_byte_balanced_corpus(
+            config_path=args.config,
+            target_bytes=args.target_mb * 1024 * 1024,
+            hf_token=args.hf_token,
+            use_json_fallback=args.use_json_fallback,
+        )
     )
     out = train_bpe_tokenizer(
         corpus_iter=corpus,
@@ -127,6 +192,9 @@ def main() -> None:
         min_frequency=int(cfg["min_frequency"]),
     )
     print(f"Saved Archon tokenizer to {out}")
+    if args.hf_repo:
+        upload_tokenizer_to_hf(args.output_dir, hf_repo=args.hf_repo, hf_token=args.hf_token)
+        print(f"Uploaded tokenizer artifacts to {args.hf_repo}/tokenizer/")
 
 
 if __name__ == "__main__":

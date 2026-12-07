@@ -1,25 +1,30 @@
-"""Kaggle CPU runner for Milestone M0: tokenize and pack one corpus bucket into uint16 shards."""
+"""Kaggle CPU runner for Milestone M0: tokenize and pack corpus buckets into uint16 shards.
+
+Features:
+- Uses verified `BUCKET_SOURCES` schemas from `archon.data.pack_shards`.
+- Prepends `<|bos|>` and appends `<|eos|>` per document.
+- Uploads every ~200 MB shard immediately to private HF Hub, updates `state.json`,
+  and deletes the local `.npy` file so `/kaggle/working/` stays < 2 GB.
+- Supports `--bucket all --pilot-3b` (3B gate) or `--target-tokens` (20B/30B),
+  optional `--train-tokenizer`, and fail-on-zero-docs guards.
+"""
 
 from __future__ import annotations
 
 import argparse
+import json
 import os
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 from archon.config import load_yaml_config
-from archon.data.pack_shards import pack_stream_to_shards
-from archon.protocol import EOS_TOKEN
-
-BUCKET_SOURCES: dict[str, tuple[str, dict[str, str], str]] = {
-    "en_fineweb_edu": ("HuggingFaceFW/fineweb-edu", {"name": "sample-10BT"}, "text"),
-    "en_cosmopedia": ("HuggingFaceTB/smollm-corpus", {"name": "cosmopedia-v2"}, "text"),
-    "hi_sangraha": ("ai4bharat/sangraha", {"data_dir": "verified/hin"}, "text"),
-    "hi_fineweb2": ("HuggingFaceFW/fineweb-2", {"name": "hin_Deva"}, "text"),
-    "hinglish": ("Abhishekcr448/Hinglish-Everyday-Conversations-1M", {}, "text"),
-    "code_python_edu": ("HuggingFaceTB/smollm-corpus", {"name": "python-edu"}, "text"),
-    "code_json": ("bigcode/starcoderdata", {"data_dir": "json"}, "content"),
-}
+from archon.data.pack_shards import (
+    BUCKET_SOURCES,
+    iter_bucket_texts,
+    pack_stream_to_shards,
+)
+from archon.protocol import BOS_TOKEN, EOS_TOKEN
 
 
 def iter_bucket_tokens(
@@ -27,66 +32,313 @@ def iter_bucket_tokens(
     tokenizer_path: Path,
     max_tokens: int,
     hf_token: str | None = None,
+    skip_docs: int = 0,
+    initial_tokens: int = 0,
+    use_json_fallback: bool = False,
+    progress_state: dict[str, Any] | None = None,
 ) -> Iterator[list[int]]:
     """Stream raw text for a bucket and yield token ID lists up to `max_tokens`."""
-    from datasets import load_dataset
     from tokenizers import Tokenizer
 
-    if bucket not in BUCKET_SOURCES:
-        raise ValueError(f"Unknown bucket {bucket!r}. Choices: {sorted(BUCKET_SOURCES)}")
-
-    repo_id, kwargs, col = BUCKET_SOURCES[bucket]
     tok = Tokenizer.from_file(str(tokenizer_path))
-    ds = load_dataset(repo_id, split="train", streaming=True, token=hf_token, **kwargs)
+    texts = iter_bucket_texts(
+        bucket=bucket,
+        hf_token=hf_token,
+        use_json_fallback=use_json_fallback,
+    )
 
-    seen_tokens = 0
-    for row in ds:
-        text = row.get(col)
-        if not isinstance(text, str) or not text.strip():
+    seen_tokens = int(initial_tokens)
+    for doc_idx, text in enumerate(texts):
+        if doc_idx < skip_docs:
             continue
         ids = tok.encode(text, add_special_tokens=False).ids
         if not ids:
             continue
+        if progress_state is not None:
+            progress_state["seen_docs"] = doc_idx + 1
+            progress_state["seen_tokens"] = seen_tokens + len(ids) + 2
         yield ids
-        seen_tokens += len(ids) + 1
+        seen_tokens += len(ids) + 2  # +1 bos_id, +1 eos_id
         if seen_tokens >= max_tokens:
             break
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description="Prepare uint16 shards for an Archon data bucket.")
-    parser.add_argument("--config", type=Path, default=Path("configs/archon_150m.yaml"))
-    parser.add_argument("--tokenizer", type=Path, required=True)
-    parser.add_argument("--bucket", type=str, required=True, choices=sorted(BUCKET_SOURCES))
-    parser.add_argument("--output-dir", type=Path, default=Path("artifacts/shards"))
-    parser.add_argument("--max-tokens", type=int, default=1_000_000_000)
-    parser.add_argument("--hf-token", type=str, default=os.environ.get("HF_TOKEN"))
-    args = parser.parse_args()
+def _upload_file_to_hf(
+    local_path: Path,
+    path_in_repo: str,
+    hf_repo: str,
+    hf_token: str | None,
+) -> None:
+    """Upload one artifact file to the private Hugging Face Hub repository."""
+    from huggingface_hub import HfApi
 
+    api = HfApi(token=hf_token)
+    api.upload_file(
+        path_or_fileobj=str(local_path),
+        path_in_repo=path_in_repo,
+        repo_id=hf_repo,
+        repo_type="dataset",
+    )
+
+
+def _load_bucket_state(
+    state_path: Path,
+    bucket: str,
+    hf_repo: str | None,
+    hf_token: str | None,
+) -> dict[str, Any]:
+    """Load resume state from local disk or Hugging Face Hub if present."""
+    if not state_path.exists() and hf_repo:
+        try:
+            from huggingface_hub import hf_hub_download
+
+            downloaded = hf_hub_download(
+                repo_id=hf_repo,
+                repo_type="dataset",
+                filename=f"shards/{bucket}/state.json",
+                token=hf_token,
+            )
+            state_path.parent.mkdir(parents=True, exist_ok=True)
+            state_path.write_text(Path(downloaded).read_text(encoding="utf-8"), encoding="utf-8")
+        except Exception:
+            pass
+
+    if state_path.exists():
+        return json.loads(state_path.read_text(encoding="utf-8"))
+
+    return {
+        "bucket": bucket,
+        "completed": False,
+        "seen_docs": 0,
+        "seen_tokens": 0,
+        "train_shards": [],
+        "val_shards": [],
+    }
+
+
+def _save_and_sync_state(
+    state_path: Path,
+    state: dict[str, Any],
+    bucket: str,
+    hf_repo: str | None,
+    hf_token: str | None,
+) -> None:
+    """Persist bucket `state.json` locally and optionally push to HF Hub."""
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    state_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
+    if hf_repo:
+        _upload_file_to_hf(
+            local_path=state_path,
+            path_in_repo=f"shards/{bucket}/state.json",
+            hf_repo=hf_repo,
+            hf_token=hf_token,
+        )
+
+
+def prepare_bucket(
+    bucket: str,
+    tokenizer_path: Path,
+    output_dir: Path,
+    max_tokens: int,
+    seq_len: int,
+    shard_tokens: int,
+    hf_repo: str | None = None,
+    hf_token: str | None = None,
+    use_json_fallback: bool = False,
+    delete_after_upload: bool = True,
+) -> tuple[Path, Path]:
+    """Tokenize, pack, and optionally HF-stream one corpus bucket."""
     from tokenizers import Tokenizer
 
-    cfg = load_yaml_config(args.config)["pretrain"]
-    tok = Tokenizer.from_file(str(args.tokenizer))
+    tok = Tokenizer.from_file(str(tokenizer_path))
+    bos_id = tok.token_to_id(BOS_TOKEN)
     eos_id = tok.token_to_id(EOS_TOKEN)
+    if bos_id is None:
+        raise ValueError(f"{BOS_TOKEN} missing from tokenizer {tokenizer_path}")
     if eos_id is None:
-        raise ValueError(f"{EOS_TOKEN} missing from tokenizer {args.tokenizer}")
+        raise ValueError(f"{EOS_TOKEN} missing from tokenizer {tokenizer_path}")
+
+    bucket_dir = output_dir / bucket
+    state_path = bucket_dir / "state.json"
+    state = _load_bucket_state(state_path, bucket, hf_repo=hf_repo, hf_token=hf_token)
+
+    train_manifest_path = bucket_dir / "train" / f"{bucket}_train_manifest.json"
+    val_manifest_path = bucket_dir / "val" / f"{bucket}_val_manifest.json"
+    if state.get("completed") and train_manifest_path.exists() and val_manifest_path.exists():
+        print(f"[skip] Bucket {bucket} already completed ({state.get('seen_tokens', 0)} tokens).")
+        return train_manifest_path, val_manifest_path
+
+    progress_state: dict[str, Any] = {
+        "seen_docs": int(state.get("seen_docs", 0)),
+        "seen_tokens": int(state.get("seen_tokens", 0)),
+    }
+
+    def _make_flush_cb(split: str) -> Any:
+        def _on_flush(shard_path: Path, entry: dict[str, int | str]) -> None:
+            key = f"{split}_shards"
+            state.setdefault(key, []).append(entry)
+            state["seen_docs"] = progress_state["seen_docs"]
+            state["seen_tokens"] = progress_state["seen_tokens"]
+            if hf_repo:
+                _upload_file_to_hf(
+                    local_path=shard_path,
+                    path_in_repo=f"shards/{bucket}/{split}/{shard_path.name}",
+                    hf_repo=hf_repo,
+                    hf_token=hf_token,
+                )
+                _save_and_sync_state(state_path, state, bucket, hf_repo, hf_token)
+                if delete_after_upload and shard_path.exists():
+                    shard_path.unlink()
+            else:
+                _save_and_sync_state(state_path, state, bucket, None, None)
+
+        return _on_flush
 
     stream = iter_bucket_tokens(
-        bucket=args.bucket,
-        tokenizer_path=args.tokenizer,
-        max_tokens=args.max_tokens,
-        hf_token=args.hf_token,
+        bucket=bucket,
+        tokenizer_path=tokenizer_path,
+        max_tokens=max_tokens,
+        hf_token=hf_token,
+        skip_docs=int(state.get("seen_docs", 0)),
+        initial_tokens=int(state.get("seen_tokens", 0)),
+        use_json_fallback=use_json_fallback,
+        progress_state=progress_state,
     )
-    train_manifest, val_manifest = pack_stream_to_shards(
+
+    train_initial = list(state.get("train_shards", []))
+    val_initial = list(state.get("val_shards", []))
+    train_manifest_path, val_manifest_path = pack_stream_to_shards(
         token_docs=stream,
-        output_dir=args.output_dir / args.bucket,
-        prefix=args.bucket,
+        output_dir=bucket_dir,
+        prefix=bucket,
         eos_id=eos_id,
-        seq_len=int(cfg["seq_len"]),
-        shard_tokens=int(cfg["shard_tokens"]),
+        bos_id=bos_id,
+        seq_len=seq_len,
+        shard_tokens=shard_tokens,
+        on_train_shard_flushed=_make_flush_cb("train"),
+        on_val_shard_flushed=_make_flush_cb("val"),
+        train_start_shard_idx=len(train_initial),
+        val_start_shard_idx=len(val_initial),
+        train_initial_manifest=train_initial,
+        val_initial_manifest=val_initial,
+        fail_on_empty=True,
     )
-    print(f"Train manifest: {train_manifest}")
-    print(f"Val manifest:   {val_manifest}")
+
+    train_meta = json.loads(train_manifest_path.read_text(encoding="utf-8"))
+    val_meta = json.loads(val_manifest_path.read_text(encoding="utf-8"))
+    if train_meta["total_tokens"] <= 0 or val_meta["total_tokens"] <= 0:
+        raise RuntimeError(
+            f"Bucket {bucket!r} failed non-empty manifest guard: "
+            f"train_tokens={train_meta['total_tokens']}, val_tokens={val_meta['total_tokens']}"
+        )
+
+    state["completed"] = True
+    state["seen_docs"] = progress_state["seen_docs"]
+    state["seen_tokens"] = progress_state["seen_tokens"]
+    if hf_repo:
+        _upload_file_to_hf(
+            train_manifest_path,
+            f"shards/{bucket}/train/{train_manifest_path.name}",
+            hf_repo,
+            hf_token,
+        )
+        _upload_file_to_hf(
+            val_manifest_path,
+            f"shards/{bucket}/val/{val_manifest_path.name}",
+            hf_repo,
+            hf_token,
+        )
+    _save_and_sync_state(state_path, state, bucket, hf_repo, hf_token)
+    return train_manifest_path, val_manifest_path
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Prepare uint16 shards for Archon data buckets.")
+    parser.add_argument("--config", type=Path, default=Path("configs/archon_150m.yaml"))
+    parser.add_argument("--tokenizer", type=Path, default=Path("artifacts/tokenizer/tokenizer.json"))
+    parser.add_argument(
+        "--bucket",
+        type=str,
+        required=True,
+        choices=[*sorted(BUCKET_SOURCES), "all"],
+    )
+    parser.add_argument("--output-dir", type=Path, default=Path("artifacts/shards"))
+    parser.add_argument("--max-tokens", type=int, default=None, help="Override token cap for a single bucket.")
+    parser.add_argument("--pilot-3b", action="store_true", help="Prepare 3B-token validation gate mix.")
+    parser.add_argument("--target-tokens", type=int, default=None, help="Total tokens across all buckets.")
+    parser.add_argument("--hf-repo", type=str, default=os.environ.get("ARCHON_HF_REPO"))
+    parser.add_argument("--hf-token", type=str, default=os.environ.get("HF_TOKEN"))
+    parser.add_argument("--use-json-fallback", action="store_true")
+    parser.add_argument("--keep-local", action="store_true", help="Do not unlink shards after HF upload.")
+    parser.add_argument("--train-tokenizer", action="store_true", help="Train + verify tokenizer before packing.")
+    parser.add_argument("--tokenizer-mb", type=int, default=450)
+    args = parser.parse_args()
+
+    raw_cfg = load_yaml_config(args.config)
+    pretrain_cfg = raw_cfg["pretrain"]
+    tok_cfg = raw_cfg["tokenizer"]
+    mix: dict[str, float] = {k: float(v) for k, v in pretrain_cfg["mix"].items()}
+
+    if args.train_tokenizer:
+        from archon.tokenizer.check_fertility import assert_m0_tokenizer_gate
+        from archon.tokenizer.train_tokenizer import (
+            iter_byte_balanced_corpus,
+            train_bpe_tokenizer,
+            upload_tokenizer_to_hf,
+        )
+
+        tok_dir = args.tokenizer.parent
+        corpus = iter_byte_balanced_corpus(
+            config_path=args.config,
+            target_bytes=args.tokenizer_mb * 1024 * 1024,
+            hf_token=args.hf_token,
+            use_json_fallback=args.use_json_fallback,
+        )
+        tok_path = train_bpe_tokenizer(
+            corpus_iter=corpus,
+            output_dir=tok_dir,
+            vocab_size=int(tok_cfg["vocab_size"]),
+            min_frequency=int(tok_cfg["min_frequency"]),
+        )
+        assert_m0_tokenizer_gate(tok_path)
+        if args.hf_repo:
+            upload_tokenizer_to_hf(tok_dir, hf_repo=args.hf_repo, hf_token=args.hf_token)
+
+    if args.bucket == "all":
+        total_budget = int(
+            args.target_tokens
+            if args.target_tokens is not None
+            else (pretrain_cfg["pilot_tokens"] if args.pilot_3b else pretrain_cfg["target_tokens"])
+        )
+        buckets = [(name, max(1, int(round(total_budget * weight)))) for name, weight in mix.items()]
+    else:
+        default_single = int(
+            args.max_tokens
+            if args.max_tokens is not None
+            else (
+                round(pretrain_cfg["pilot_tokens"] * mix[args.bucket])
+                if args.pilot_3b
+                else 1_000_000_000
+            )
+        )
+        buckets = [(args.bucket, default_single)]
+
+    for bucket_name, bucket_tokens in buckets:
+        print(f"=== Preparing bucket={bucket_name} target_tokens={bucket_tokens:,} ===")
+        train_m, val_m = prepare_bucket(
+            bucket=bucket_name,
+            tokenizer_path=args.tokenizer,
+            output_dir=args.output_dir,
+            max_tokens=bucket_tokens,
+            seq_len=int(pretrain_cfg["seq_len"]),
+            shard_tokens=int(pretrain_cfg["shard_tokens"]),
+            hf_repo=args.hf_repo,
+            hf_token=args.hf_token,
+            use_json_fallback=args.use_json_fallback,
+            delete_after_upload=not args.keep_local,
+        )
+        print(f"Train manifest: {train_m}")
+        print(f"Val manifest:   {val_m}")
 
 
 if __name__ == "__main__":
