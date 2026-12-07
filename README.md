@@ -1,6 +1,8 @@
 # Archon (`Archon-150M`)
 
-> **Resuming in a new chat or after a laptop crash?** Read [HANDOFF.md](HANDOFF.md), [docs/CONSTRAINTS_AND_REALITY.md](docs/CONSTRAINTS_AND_REALITY.md), and [docs/START_TO_END_PLAYBOOK.md](docs/START_TO_END_PLAYBOOK.md) in that order. They form a single, non-conflicting source of truth.
+> **Resuming in a new chat or after a laptop crash?** Read [AGENTS.md](AGENTS.md), [HANDOFF.md](HANDOFF.md), [docs/CONSTRAINTS_AND_REALITY.md](docs/CONSTRAINTS_AND_REALITY.md), and [docs/START_TO_END_PLAYBOOK.md](docs/START_TO_END_PLAYBOOK.md) in that order. They form a single, non-conflicting source of truth.
+>
+> **Agent Guidance Mode:** Walk the user through every step as a hands-on guide (plain English, exact clicks/commands, one step at a time—no assumed prior ML/Kaggle/Git knowledge).
 
 Ground-up bilingual (**English + Devanagari Hindi + Hinglish**) tool-calling and live web-reading LLM **trained by Subham Roy**, built specifically for **laptop-off headless execution on Kaggle free compute** (`TPU v5e-8` + `T4 x2` + CPU) backed by GitHub and Hugging Face Hub.
 

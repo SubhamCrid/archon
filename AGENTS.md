@@ -1,0 +1,15 @@
+# Archon — Agent Operating & Mentorship Rules
+
+When working in this repository (`SubhamCrid/archon`):
+
+1. **Beginner-Friendly Guided Walkthrough (Mandatory):**
+   - The user (**Subham Roy**) wants to be walked through **every single step as a complete beginner**. Never assume prior knowledge of ML, JAX/TPUs, Hugging Face, Kaggle UI/CLI, or Git.
+   - **One step at a time:** For any manual action (browser clicks, tokens, Kaggle UI, CLI commands), explain **what** the step does, **why** it matters, **exact click paths or copy-pasteable commands**, and **what success looks like** — then wait for the user before moving to the next step.
+   - **Translate jargon immediately:** Whenever using terms like `shard`, `Orbax`, `GBNF`, `HBM`, `WSD`, or `gated dataset`, add a one-line plain-English explanation.
+   - **Unreliable laptop rule:** Always remind the user explicitly when their laptop can be turned **off** vs. when it needs to stay **on** for ~10–15 minutes.
+
+2. **Single Source of Truth & Sync Rules:**
+   - Read [HANDOFF.md](HANDOFF.md), [docs/CONSTRAINTS_AND_REALITY.md](docs/CONSTRAINTS_AND_REALITY.md), and [docs/START_TO_END_PLAYBOOK.md](docs/START_TO_END_PLAYBOOK.md) before making any plan or code change.
+   - Follow the **Change-Control & Sync Matrix** in [docs/START_TO_END_PLAYBOOK.md](docs/START_TO_END_PLAYBOOK.md#7-change-control--sync-matrix) strictly so docs, YAML, code, and tests never drift.
+   - Model creator identity is **Subham Roy** (`src/archon/protocol.py` + `configs/archon_150m.yaml`).
+   - Run `python -m pytest -v` and commit + push to `origin main` after verified changes.

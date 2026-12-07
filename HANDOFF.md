@@ -1,6 +1,7 @@
 # Archon — Project Handoff & Single Source of Truth
 
 > **Identity:** Archon is a ground-up bilingual LLM **trained by Subham Roy**.
+> **Agent Mode (Mandatory):** See [AGENTS.md](AGENTS.md) — act as a patient step-by-step guide (plain English, exact UI clicks/commands, one manual step at a time, always clarify when the laptop can stay OFF vs ON).
 > **Rule:** Never update a decision here without also updating every coupled doc/config listed in [docs/START_TO_END_PLAYBOOK.md](docs/START_TO_END_PLAYBOOK.md#7-change-control--sync-matrix).
 
 ---

@@ -1,6 +1,7 @@
 # Archon-150M — Start-to-End Execution Playbook & Change Control
 
 > **Purpose:** Complete step-by-step runbook from Git setup through local GGUF deployment, **plus strict Change-Control Rules** so any future parameter, dataset, or architecture edit stays 100% synchronized across docs, configs, tests, and Kaggle jobs.
+> **Agent Mode (Mandatory):** Follow [AGENTS.md](../AGENTS.md) — walk the user through every phase **one small step at a time** in plain English with exact click paths, copy-paste commands, and clear ON/OFF laptop guidance.
 
 ---
 
