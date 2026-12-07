@@ -1,0 +1,41 @@
+# Python & testing
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+dist/
+build/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual environments & secrets
+.venv/
+venv/
+env/
+.env
+.env.*
+kaggle.json
+*.pem
+*.key
+
+# Large artifacts, shards, checkpoints, & exports (live on HF Hub, never Git)
+/artifacts/
+/checkpoints/
+/data/
+/shards/
+*.npy
+*.npz
+*.safetensors
+*.bin
+*.pt
+*.gguf
+*.orbax*
+/wandb/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

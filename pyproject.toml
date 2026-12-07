@@ -1,0 +1,53 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "archon"
+version = "0.1.0"
+description = "Archon: Ground-up bilingual (English + Hindi + Hinglish) tool-calling LLM trained by Subham Roy"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.26.0",
+    "pyyaml>=6.0",
+]
+
+[project.optional-dependencies]
+data = [
+    "tokenizers>=0.20.0",
+    "datasets>=3.0.0",
+    "huggingface_hub>=0.25.0",
+    "tqdm>=4.66.0",
+]
+# Note: Never install/upgrade jax[tpu] on Kaggle TPU VMs; use Kaggle's preinstalled jax/libtpu.
+tpu = [
+    "flax>=0.8.5",
+    "optax>=0.2.3",
+    "orbax-checkpoint>=0.6.0",
+    "huggingface_hub>=0.25.0",
+]
+sft = [
+    "transformers>=4.46.0",
+    "datasets>=3.0.0",
+    "accelerate>=1.0.0",
+    "trl>=0.12.0",
+    "rank-bm25>=0.2.2",
+    "trafilatura>=1.12.0",
+    "huggingface_hub>=0.25.0",
+]
+export = [
+    "safetensors>=0.4.5",
+    "transformers>=4.46.0",
+    "jinja2>=3.1.4",
+]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

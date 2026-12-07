@@ -1,0 +1,81 @@
+# Archon — Project Handoff & Single Source of Truth
+
+> **Identity:** Archon is a ground-up bilingual LLM **trained by Subham Roy**.
+> **Rule:** Never update a decision here without also updating every coupled doc/config listed in [docs/START_TO_END_PLAYBOOK.md](docs/START_TO_END_PLAYBOOK.md#7-change-control--sync-matrix).
+
+---
+
+## 1. Locked Design Decisions
+
+1. **Root Model & Gate:** Ground-up pretraining from random weights for **`Archon-150M`**, validated through a **3B-token end-to-end gate** (`Pretrain 3B -> Quick SFT -> Eval`) before full training. The `49,152` tokenizer and `uint16` shards remain 100% reusable if scaling to `Archon-350M` later.
+2. **Architecture ([configs/archon_150m.yaml](configs/archon_150m.yaml)):**
+   - Llama-style decoder-only Transformer: `18` layers, `d_model=768`, `12` query heads (`head_dim=64`), `4` KV heads (GQA 3:1), `d_ff=2048` (SwiGLU), `RMSNorm`, `RoPE` (`theta=100000.0`), tied embeddings, no biases, `max_seq_len=4096`.
+   - Exact parameter count: **`151,023,360`** (`37,748,736` tied embeddings + `113,274,624` transformer blocks/final norm).
+3. **Context Curriculum:** Two-stage pretraining over unified `4096`-row `uint16` shards:
+   - **Stage 1 (`80%` tokens):** Reshape `(B, 4096)` → `(2B, 2048)` with `compute_segment_ids` + RoPE position reset.
+   - **Stage 2 (`20%` tokens):** Full `(B, 4096)` context adaptation prior to SFT.
+4. **Pretrain Scale & LR Schedule:**
+   - **Pilot Gate:** `3B` tokens.
+   - **Primary Full Run:** `20B` tokens using **WSD** (Warmup `2000` steps → Stable plateau `peak_lr=6e-4` to `17B` → Decay to `min_lr=6e-5` across `17B–20B`). Pre-decay `17B` checkpoint stays branchable to extend to `30B` if desired.
+   - **16 GiB HBM-safe batching:** `global_batch_size=128` (`micro_batch_size_per_chip=4 × grad_accum_steps=4` at `4096`), `splash_attention` + `remat` + chunked cross-entropy (`chunk_size=1024`).
+5. **Tokenizer & Protocol ([src/archon/protocol.py](src/archon/protocol.py)):**
+   - Custom **`49,152`-vocab** `NFC` + explicit `Split` (`[\p{L}\p{M}]+` + `\p{N}{1,3}`) + `ByteLevel(use_regex=False)` BPE trained on a **~450 MB UTF-8 byte-balanced corpus**.
+   - Atomic special tokens: `<|pad|>`, `<|bos|>`, `<|eos|>`, `<|im_start|>`, `<|im_end|>`, `<|tool_call|>`, `<|/tool_call|>`, `<|tool_response|>`, `<|/tool_response|>`, `<|reserved_0..3|>`.
+   - Active `<|bos|>` prepended at doc/conversation start; `build_jinja_chat_template()` matches `format_conversation()` byte-for-byte including `<|tool_response|>` wrapping.
+   - Canonical creator identity baked into `DEFAULT_SYSTEM_PROMPT`: `"You are Archon, a helpful bilingual assistant trained by Subham Roy."`
+6. **Compute & Laptop-Off Ops:**
+   - **Code Backup:** Private GitHub repo (`https://github.com/SubhamCrid/archon.git`, `main` branch).
+   - **Headless Runs:** `kaggle kernels push -t 32400` (`CPU` 12h / `TPU v5e-8` 9h / `T4 x2` 12h). Laptop turns **off** after pushing.
+   - **Checkpoint Sync:** Auto-push Orbax checkpoints (~1.6–2.1 GB) + loader cursors to a private **Hugging Face Hub** repo every **25 minutes / 1000 steps**, pruning older local checkpoints and exiting cleanly at **8h15m** (`495` min).
+7. **Post-Training & Runtime:**
+   - **Stage 2 (TPU):** Masked SFT (loss masked on `system`, `user`, `<|tool_response|>`) including creator-identity (`Subham Roy`), abstention, and cross-lingual web-QA dialogues.
+   - **Stage 3 (TPU):** Offline Sandbox RFT + static-shape **DPO** (`beta=0.1`).
+   - **Stage 4 (`T4 x2` FP16 after HF export):** Verifiable-reward **GRPO** (`TRL`) against `offline_web_sandbox.py` (uses 30h/wk GPU quota).
+   - **Export & Local Runtime:** HF `LlamaForCausalLM` (`safetensors`) → GGUF (`Q8_0`, `Q4_K_M` ~100 MB) running on `llama.cpp` + stateful GBNF JSON + `trafilatura` Markdown extraction (`1,000–2,200` tokens).
+
+---
+
+## 2. Verified Dataset Plan (Zero-Placeholder Schemas)
+
+### Stage 1: Pretraining (`20B` WSD Primary Mix, `uint16` Packed Shards)
+- **44% English:**
+  - `34%` `HuggingFaceFW/fineweb-edu` (`name="sample-10BT"`, `split="train"`, col `text`)
+  - `10%` `HuggingFaceTB/smollm-corpus` (`name="cosmopedia-v2"`, `split="train"`, col `text`)
+- **30% Hindi (Devanagari):**
+  - `18%` `ai4bharat/sangraha` (`name="verified"`, `split="hin"`, col `text`)
+  - `12%` `HuggingFaceFW/fineweb-2` (`name="hin_Deva"`, `split="train"`, col `text`)
+- **6% Hinglish (capped repeats to prevent overfitting):**
+  - `Abhishekcr448/Hinglish-Everyday-Conversations-1M` (cols `input` + `output`, ~1M short turns)
+  - `Yugrathee28/Hinglish-dataset` (col `text`, 5k rows)
+  - `ai4bharat/sangraha` (`name="synthetic"`, `split="hin_Latn"`, col `text`, 5.77M rows)
+- **20% Code & JSON:**
+  - `12%` `Avelina/python-edu-cleaned` (`split="train"`, col `text`, 7.67M rows)
+  - `8%` `bigcode/starcoderdata` (`data_dir="json"`, col `content` — gated; fallback `bigcode/the-stack-smol-xl` filtered `ext == "json"`)
+
+### Stage 2: SFT & Post-Training (`220k–280k` Dialogues, Assistant-Only Loss)
+- **Dynamic Tool Calling:** `Team-ACE/ToolACE`, `Salesforce/xlam-function-calling-60k` (gated), `glaiveai/glaive-function-calling-v2`, `NousResearch/hermes-function-calling-v1`
+- **Hindi & Hinglish Chat:** `ai4bharat/indic-align`, `MayurChawla/hinglish-instruct-dataset`, `DSMJ910/hinglish-instruct-10k`, `Sujalvc/hinglish-instruct-dataset`, `Abhishekcr448/Hinglish-Everyday-Conversations-1M`
+- **English Chat:** `HuggingFaceTB/smoltalk`
+- **Identity & Grounded Web QA + Abstention:** Mandatory **Subham Roy** identity Q&A (EN/HI/Hinglish) + offline BM25 web-QA trajectories (`web_search -> fetch_webpage -> grounded answer / abstention`)
+- **Synthetic Bilingual Bridge (`T4 x2`, post-3B gate):** `Qwen3-4B` (`FP16`) synthesizing ~25k–35k cross-lingual tool + web-reading + abstention dialogues
+
+### Stage 3: Held-Out Eval & Offline RL Sandbox
+- Held-out `uint16` validation shards per domain (`en`, `hi_deva`, `hinglish`, `code_json`)
+- `gorilla-llm/Berkeley-Function-Calling-Leaderboard` (BFCL) + bilingual Hindi/Hinglish tool subset
+- Offline BM25 web sandbox (`rank-bm25` + cached clean Markdown pages + simulated empty/404 pages)
+
+---
+
+## 3. Current Repository State & Next Steps
+
+### Completed & Verified
+- Repository initialized with `.gitignore` and pushed to `https://github.com/SubhamCrid/archon.git` (`main`).
+- Documentation synchronized (`README.md`, `HANDOFF.md`, `docs/CONSTRAINTS_AND_REALITY.md`, `docs/START_TO_END_PLAYBOOK.md`).
+- `pyproject.toml` updated (removed `jax[tpu]` overwrite hazard on Kaggle TPU).
+- `configs/archon_150m.yaml` and `src/archon/config.py` aligned to `20B WSD`, `6%` Hinglish, `2048 -> 4096` curriculum, `micro_batch=4/chip × 4 accum`, and `creator: "Subham Roy"`.
+- `src/archon/protocol.py` fixed (`Subham Roy` identity, `<|bos|>`, Jinja `<|tool_response|>` parity).
+
+### Pending Implementation Queue (Follow [docs/START_TO_END_PLAYBOOK.md](docs/START_TO_END_PLAYBOOK.md))
+1. **Phase 0/1 Remaining Fixes:** Fix Devanagari regex + byte-balanced sampling in `src/archon/tokenizer/train_tokenizer.py` & `check_fertility.py`; fix `BUCKET_SOURCES` schemas, `bos_id`, and shard-by-shard HF upload/delete in `src/archon/data/pack_shards.py` & `scripts/kaggle_m0_prepare.py`; add `scripts/kaggle_bootstrap.py` and `kaggle/` metadata.
+2. **Phase 2–3 (`M0`–`M1` + `3B` Gate):** Implement `src/archon/data/stream_loader.py`, `src/archon/model/transformer.py` (`splash_attention` + `remat` + segment RoPE), `src/archon/train/losses.py` (chunked CE), and `src/archon/train/pretrain.py` (WSD + 25m checkpointing); run 15m TPU smoke test → **3B-token gate**.
+3. **Phase 4–5 (`20B` WSD + `M5`–`M6`):** Run `20B` WSD pretraining → `offline_web_sandbox.py` + Masked SFT → RFT + DPO (`TPU`) → `eval_bilingual.py` → `to_hf.py` → `grpo_t4.py` (`T4 x2` FP16) → GGUF + `src/archon/runtime/web_agent.py`.
