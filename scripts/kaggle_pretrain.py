@@ -20,6 +20,13 @@ def main() -> None:
     parser.add_argument("--cache-dir", type=Path, default=Path("/tmp/archon_cache"))
     parser.add_argument("--tokenizer", type=Path, default=None)
     args = parser.parse_args()
+    if not args.hf_token:
+        try:
+            from kaggle_secrets import UserSecretsClient
+
+            args.hf_token = UserSecretsClient().get_secret("HF_TOKEN")
+        except Exception:
+            pass
 
     summary = run_pretrain(
         config_path=args.config,

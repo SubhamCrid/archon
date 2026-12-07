@@ -273,6 +273,13 @@ def main() -> None:
     parser.add_argument("--train-tokenizer", action="store_true", help="Train + verify tokenizer before packing.")
     parser.add_argument("--tokenizer-mb", type=int, default=450)
     args = parser.parse_args()
+    if not args.hf_token:
+        try:
+            from kaggle_secrets import UserSecretsClient
+
+            args.hf_token = UserSecretsClient().get_secret("HF_TOKEN")
+        except Exception:
+            pass
 
     raw_cfg = load_yaml_config(args.config)
     pretrain_cfg = raw_cfg["pretrain"]

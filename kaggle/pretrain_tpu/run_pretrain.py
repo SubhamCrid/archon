@@ -13,7 +13,24 @@ HF_REPO = os.environ.get("ARCHON_HF_REPO", "SubhamCrid/archon-artifacts")
 PRETRAIN_MODE = os.environ.get("ARCHON_PRETRAIN_MODE", "smoke")  # "smoke", "pilot-3b", "full-20b"
 
 
+def _export_kaggle_secret(name: str) -> None:
+    if os.environ.get(name):
+        return
+    try:
+        from kaggle_secrets import UserSecretsClient
+
+        val = UserSecretsClient().get_secret(name)
+        if val:
+            os.environ[name] = val
+    except Exception:
+        pass
+
+
 def main() -> None:
+    os.environ.setdefault("HF_HOME", "/tmp/hf_home")
+    _export_kaggle_secret("HF_TOKEN")
+    _export_kaggle_secret("GITHUB_TOKEN")
+
     bootstrap_path = Path("/tmp/kaggle_bootstrap.py")
     urllib.request.urlretrieve(BOOTSTRAP_URL, bootstrap_path)
 

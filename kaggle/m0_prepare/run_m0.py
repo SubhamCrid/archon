@@ -14,7 +14,24 @@ M0_MODE = os.environ.get("ARCHON_M0_MODE", "pilot-3b")  # "pilot-3b" or "full-20
 USE_JSON_FALLBACK = os.environ.get("ARCHON_USE_JSON_FALLBACK", "0") == "1"
 
 
+def _export_kaggle_secret(name: str) -> None:
+    if os.environ.get(name):
+        return
+    try:
+        from kaggle_secrets import UserSecretsClient
+
+        val = UserSecretsClient().get_secret(name)
+        if val:
+            os.environ[name] = val
+    except Exception:
+        pass
+
+
 def main() -> None:
+    os.environ.setdefault("HF_HOME", "/tmp/hf_home")
+    _export_kaggle_secret("HF_TOKEN")
+    _export_kaggle_secret("GITHUB_TOKEN")
+
     bootstrap_path = Path("/tmp/kaggle_bootstrap.py")
     urllib.request.urlretrieve(BOOTSTRAP_URL, bootstrap_path)
 
