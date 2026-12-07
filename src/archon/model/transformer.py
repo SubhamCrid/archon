@@ -90,16 +90,19 @@ def _splash_or_fallback_attention(
         causal_mask = splash_attention.CausalMask(shape=(seq_len, seq_len))
         multi_mask = splash_attention.MultiHeadMask(masks=[causal_mask] * n_heads)
         block_size = 512 if seq_len % 512 == 0 else 128
-        block_sizes = splash_attention.BlockSizes(
-            block_q=block_size,
-            block_kv=block_size,
-            block_kv_compute=block_size,
-            block_q_dkv=block_size,
-            block_kv_dkv=block_size,
-            block_kv_dkv_compute=block_size,
-            block_q_dq=block_size,
-            block_kv_dq=block_size,
-        )
+        if hasattr(splash_attention.BlockSizes, "get_default"):
+            block_sizes = splash_attention.BlockSizes.get_default()
+        else:
+            block_sizes = splash_attention.BlockSizes(
+                block_q=block_size,
+                block_kv=block_size,
+                block_kv_compute=block_size,
+                block_q_dkv=block_size,
+                block_kv_dkv=block_size,
+                block_kv_dkv_compute=block_size,
+                block_q_dq=block_size,
+                block_kv_dq=block_size,
+            )
         kernel = splash_attention.make_splash_mha(
             mask=multi_mask,
             head_shards=1,
@@ -113,7 +116,8 @@ def _splash_or_fallback_attention(
 
         def _single_item(q_i: Any, k_i: Any, v_i: Any, seg_i: Any) -> Any:
             seg = splash_attention.SegmentIds(q=seg_i, kv=seg_i)
-            return kernel(q_i, k_i, v_i, segment_ids=seg)
+            res = kernel(q_i, k_i, v_i, segment_ids=seg)
+            return res[0] if isinstance(res, tuple) else res
 
         out_t = jax.vmap(_single_item)(q_t, k_t, v_t, segment_ids)
         return jnp.transpose(out_t, (0, 2, 1, 3))

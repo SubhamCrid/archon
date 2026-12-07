@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import faulthandler
 import json
 import math
 import shutil
+import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+faulthandler.enable(file=sys.stderr, all_threads=True)
 
 import numpy as np
 
@@ -207,6 +211,36 @@ def save_checkpoint_and_sync(
     return step_dir
 
 
+def _resolve_eos_id(
+    tokenizer_path: Path | None,
+    hf_repo: str | None,
+    hf_token: str | None,
+) -> int:
+    """Resolve `<|eos|>` ID from `tokenizer.json` without requiring `tokenizers` wheel."""
+    resolved_path = tokenizer_path
+    if (resolved_path is None or not resolved_path.exists()) and hf_repo:
+        from huggingface_hub import hf_hub_download
+
+        resolved_path = Path(
+            hf_hub_download(
+                repo_id=hf_repo,
+                repo_type="dataset",
+                filename="tokenizer/tokenizer.json",
+                token=hf_token,
+            )
+        )
+
+    if resolved_path is not None and resolved_path.exists():
+        raw = json.loads(resolved_path.read_text(encoding="utf-8"))
+        for entry in raw.get("added_tokens", []):
+            if entry.get("content") == EOS_TOKEN:
+                return int(entry["id"])
+        vocab = raw.get("model", {}).get("vocab", {})
+        if EOS_TOKEN in vocab:
+            return int(vocab[EOS_TOKEN])
+    return 2
+
+
 def run_pretrain(
     config_path: Path,
     mode: str = "smoke",
@@ -232,28 +266,11 @@ def run_pretrain(
 
     devices = jax.devices()
     num_chips = len(devices)
+    print(f"[pretrain] mode={mode} backend={jax.default_backend()} chips={num_chips}", flush=True)
     plan = build_wsd_plan(pretrain_cfg, mode=mode, num_chips=num_chips)
 
     if eos_id is None:
-        if tokenizer_path is not None and tokenizer_path.exists():
-            from tokenizers import Tokenizer
-
-            eos_id = Tokenizer.from_file(str(tokenizer_path)).token_to_id(EOS_TOKEN)
-        elif hf_repo:
-            from huggingface_hub import hf_hub_download
-            from tokenizers import Tokenizer
-
-            tok_file = hf_hub_download(
-                repo_id=hf_repo,
-                repo_type="dataset",
-                filename="tokenizer/tokenizer.json",
-                token=hf_token,
-            )
-            eos_id = Tokenizer.from_file(tok_file).token_to_id(EOS_TOKEN)
-        else:
-            eos_id = 2
-
-    assert eos_id is not None
+        eos_id = _resolve_eos_id(tokenizer_path=tokenizer_path, hf_repo=hf_repo, hf_token=hf_token)
 
     mesh = Mesh(mesh_utils.create_device_mesh((num_chips,)), axis_names=("data",))
     replicated_sharding = NamedSharding(mesh, PartitionSpec())
@@ -305,7 +322,11 @@ def run_pretrain(
             cache_dir=cache_dir,
         )
 
-    restored_dir = _try_download_latest_checkpoint(ckpt_root, remote_prefix, hf_repo, hf_token)
+    restored_dir = (
+        None
+        if mode == "smoke"
+        else _try_download_latest_checkpoint(ckpt_root, remote_prefix, hf_repo, hf_token)
+    )
     if restored_dir is not None:
         checkpointer = ocp.PyTreeCheckpointer()
         restored = checkpointer.restore(str(restored_dir / "orbax"))
@@ -370,7 +391,12 @@ def run_pretrain(
 
     last_loss = 0.0
     smoke_rng = np.random.default_rng(123)
-    smoke_fixed_batch = smoke_rng.integers(3, model_cfg.vocab_size, size=(global_batch_4096, 4096), dtype=np.uint16)
+    if mode == "smoke" and loader is not None:
+        smoke_fixed_batch = loader.next_batch(global_batch_4096, target_seq_len=4096)
+    else:
+        smoke_fixed_batch = smoke_rng.integers(
+            3, model_cfg.vocab_size, size=(global_batch_4096, 4096), dtype=np.uint16
+        )
 
     step = start_step
     try:
@@ -379,7 +405,9 @@ def run_pretrain(
             use_stage2 = mode == "smoke" or tokens_done >= plan.stage1_tokens
             seq_len = plan.stage2_seq_len if use_stage2 else plan.stage1_seq_len
 
-            if loader is not None:
+            if mode == "smoke":
+                raw_batch = smoke_fixed_batch
+            elif loader is not None:
                 raw_batch = loader.next_batch(global_batch_4096, target_seq_len=seq_len)
             else:
                 raw_batch = smoke_fixed_batch if seq_len == 4096 else smoke_fixed_batch.reshape(-1, 2048)
@@ -407,7 +435,8 @@ def run_pretrain(
                 print(
                     f"[step {step}/{plan.total_steps}] seq={seq_len} "
                     f"tokens={loader.tokens_consumed if loader else step * plan.tokens_per_step:,} "
-                    f"lr={lr_now:.2e} loss={last_loss:.4f}"
+                    f"lr={lr_now:.2e} loss={last_loss:.4f}",
+                    flush=True,
                 )
 
             if mode == "smoke" and step == 5:
