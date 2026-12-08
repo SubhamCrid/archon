@@ -383,10 +383,38 @@ def run_pretrain(
         new_p = optax.apply_updates(p, updates)
         return new_p, new_opt_s, mean_loss
 
+    @jax.jit
+    def eval_micro_loss(p: Any, tok_mb: Any, seg_mb: Any) -> Any:
+        return _micro_loss(p, tok_mb, seg_mb)
+
+    val_domains: dict[str, dict[str, float]] = {
+        "en": {"en_fineweb_edu": 0.34, "en_cosmopedia": 0.10},
+        "hi_deva": {"hi_sangraha": 0.18, "hi_fineweb2": 0.12},
+        "hinglish": {"hinglish": 1.0},
+        "code_json": {"code_python_edu": 0.12, "code_json": 0.08},
+    }
+    val_loaders: dict[str, ShardStreamLoader] = {}
+    if mode != "smoke" and (hf_repo or local_shards_dir):
+        for dom_name, dom_mix in val_domains.items():
+            try:
+                val_loaders[dom_name] = ShardStreamLoader(
+                    mix=dom_mix,
+                    split="val",
+                    hf_repo=hf_repo,
+                    hf_token=hf_token,
+                    local_source_dir=local_shards_dir,
+                    cache_dir=cache_dir / f"val_{dom_name}",
+                    prefetch_shards=1,
+                    delete_consumed_shard=False,
+                )
+            except Exception as exc:
+                print(f"[warn] Val loader disabled for {dom_name}: {exc}", flush=True)
+
     session_start = time.monotonic()
     last_ckpt_time = session_start
     ckpt_every_steps = int(pretrain_cfg["checkpoint_every_steps"])
     ckpt_every_secs = float(pretrain_cfg["checkpoint_every_minutes"]) * 60.0
+    eval_every_steps = int(pretrain_cfg.get("eval_every_steps", 500))
     max_session_secs = float(pretrain_cfg["max_session_minutes"]) * 60.0
     saved_plateau_tag = False
 
@@ -439,6 +467,21 @@ def run_pretrain(
                     f"lr={lr_now:.2e} loss={last_loss:.4f}",
                     flush=True,
                 )
+
+            if val_loaders and (step % eval_every_steps == 0 or step == plan.total_steps):
+                val_micro_batch = (micro_per_chip_4096 * num_chips) if seq_len == 4096 else (micro_per_chip_4096 * num_chips)
+                val_parts: list[str] = []
+                for dom_name, v_loader in val_loaders.items():
+                    v_batch = v_loader.next_batch(val_micro_batch, target_seq_len=seq_len)
+                    # If seq_len=2048, next_batch(B) returns (2B, 2048); slice first B*2 or eval full (2B, 2048)
+                    if seq_len == 2048:
+                        v_batch = v_batch[: val_micro_batch * 2]
+                    v_segs = compute_segment_ids(v_batch, eos_id=eos_id)
+                    v_tok_sh = jax.device_put(v_batch.astype(np.int32), NamedSharding(mesh, PartitionSpec("data", None)))
+                    v_seg_sh = jax.device_put(v_segs.astype(np.int32), NamedSharding(mesh, PartitionSpec("data", None)))
+                    v_loss = float(eval_micro_loss(params, v_tok_sh, v_seg_sh))
+                    val_parts.append(f"{dom_name}={v_loss:.4f}")
+                print(f"[eval step {step}] " + " ".join(val_parts), flush=True)
 
             if mode == "smoke" and step == 5:
                 save_checkpoint_and_sync(
@@ -496,6 +539,8 @@ def run_pretrain(
     finally:
         if loader is not None:
             loader.close()
+        for v_loader in val_loaders.values():
+            v_loader.close()
 
     return {
         "mode": mode,

@@ -8,7 +8,7 @@ import numpy as np
 
 from archon.config import load_yaml_config
 from archon.data.pack_shards import compute_segment_ids
-from archon.model.transformer import blockwise_flash_attention_np, compute_segment_positions_np
+from archon.model.transformer import compute_segment_positions_np, q_chunked_attention_np
 from archon.train.losses import chunked_cross_entropy_np
 from archon.train.pretrain import build_wsd_plan, compute_wsd_lr
 from scripts.kaggle_bootstrap import build_pip_install_cmd
@@ -107,5 +107,5 @@ def test_blockwise_flash_attention_matches_full_attention() -> None:
     probs = probs / np.sum(probs, axis=-1, keepdims=True)
     expected = np.einsum("bhqk,bkhd->bqhd", probs, v_exp)
 
-    actual = blockwise_flash_attention_np(q, k, v, seg_ids, q_block_size=4, kv_block_size=4)
+    actual = q_chunked_attention_np(q, k, v, seg_ids, q_block_size=4)
     assert np.max(np.abs(actual - expected)) < 1e-5

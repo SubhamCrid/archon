@@ -4,9 +4,9 @@ Key 16 GiB/chip HBM optimizations:
 - GQA 3:1 (12 Q heads, 4 KV heads, head_dim=64)
 - Document-isolated segment-reset RoPE (`theta=100000.0`)
 - `jax.checkpoint` (`remat`) around each Transformer block
-- Pure-XLA Blockwise Online-Softmax FlashAttention (`jax.lax.scan` + `jax.checkpoint`),
-  keeping peak attention HBM < 50 MiB/layer on Kaggle's `TPU v5e-8` without Pallas/libtpu
-  build-date mismatches
+- Static prefix-sliced Q-chunked Causal+Segment Attention (`q_block=1024`, `@jax.checkpoint`),
+  capping attention score memory at <= 768 MiB without nested `lax.scan`/`lax.cond` stalls
+  or Pallas `libtpu` date-check failures
 - Tied input/output embeddings returning `(B, T, d_model)` hidden states for chunked CE
 """
 
@@ -47,22 +47,14 @@ def compute_segment_positions_jax(segment_ids: Any) -> Any:
     return idx - start_indices
 
 
-def _pick_block_size(seq_len: int, preferred: int = 512) -> int:
-    for candidate in (preferred, 256, 128, 64, 32, 16, 8, 4, 2, 1):
-        if candidate <= seq_len and seq_len % candidate == 0:
-            return candidate
-    return 1
-
-
-def blockwise_flash_attention_np(
+def q_chunked_attention_np(
     q: np.ndarray,
     k: np.ndarray,
     v: np.ndarray,
     segment_ids: np.ndarray,
     q_block_size: int = 4,
-    kv_block_size: int = 4,
 ) -> np.ndarray:
-    """Pure-NumPy reference for blockwise online-softmax causal+segment attention."""
+    """Pure-NumPy reference for static prefix-sliced Q-chunked causal+segment attention."""
     bsz, seq_len, n_heads, head_dim = q.shape
     n_kv_heads = k.shape[2]
     repeat_factor = n_heads // n_kv_heads
@@ -70,42 +62,28 @@ def blockwise_flash_attention_np(
     v_exp = np.repeat(v, repeat_factor, axis=2) if repeat_factor > 1 else v
 
     scale = head_dim**-0.5
-    out = np.zeros((bsz, seq_len, n_heads, head_dim), dtype=np.float32)
+    chunks: list[np.ndarray] = []
 
     for q_start in range(0, seq_len, q_block_size):
         q_end = min(seq_len, q_start + q_block_size)
-        q_blk = q[:, q_start:q_end].astype(np.float32)  # (B, Bq, H, D)
+        q_blk = q[:, q_start:q_end].astype(np.float32)
+        k_pref = k_exp[:, :q_end].astype(np.float32)
+        v_pref = v_exp[:, :q_end].astype(np.float32)
+
         q_pos = np.arange(q_start, q_end)[None, None, :, None]
+        kv_pos = np.arange(0, q_end)[None, None, None, :]
         q_seg = segment_ids[:, None, q_start:q_end, None]
+        kv_seg = segment_ids[:, None, None, :q_end]
 
-        m_i = np.full((bsz, n_heads, q_end - q_start, 1), -1e9, dtype=np.float32)
-        l_i = np.zeros((bsz, n_heads, q_end - q_start, 1), dtype=np.float32)
-        acc = np.zeros((bsz, n_heads, q_end - q_start, head_dim), dtype=np.float32)
+        scores = np.einsum("bqhd,bkhd->bhqk", q_blk, k_pref) * scale
+        allowed = (kv_pos <= q_pos) & (q_seg == kv_seg)
+        scores = np.where(allowed, scores, -1e9)
+        scores = scores - np.max(scores, axis=-1, keepdims=True)
+        probs = np.exp(scores) * allowed
+        probs = probs / np.maximum(np.sum(probs, axis=-1, keepdims=True), 1e-6)
+        chunks.append(np.einsum("bhqk,bkhd->bqhd", probs, v_pref))
 
-        for kv_start in range(0, q_end, kv_block_size):
-            kv_end = min(seq_len, kv_start + kv_block_size)
-            k_blk = k_exp[:, kv_start:kv_end].astype(np.float32)
-            v_blk = v_exp[:, kv_start:kv_end].astype(np.float32)
-            kv_pos = np.arange(kv_start, kv_end)[None, None, None, :]
-            kv_seg = segment_ids[:, None, None, kv_start:kv_end]
-
-            scores = np.einsum("bqhd,bkhd->bhqk", q_blk, k_blk) * scale
-            allowed = (kv_pos <= q_pos) & (q_seg == kv_seg)
-            scores = np.where(allowed, scores, -1e9)
-
-            block_max = np.max(scores, axis=-1, keepdims=True)
-            m_new = np.maximum(m_i, block_max)
-            alpha = np.exp(m_i - m_new)
-            p = np.exp(scores - m_new) * allowed
-
-            l_new = alpha * l_i + np.sum(p, axis=-1, keepdims=True)
-            acc = alpha * acc + np.einsum("bhqk,bkhd->bhqd", p, v_blk)
-            m_i, l_i = m_new, l_new
-
-        block_out = acc / np.maximum(l_i, 1e-6)
-        out[:, q_start:q_end] = np.transpose(block_out, (0, 2, 1, 3))
-
-    return out
+    return np.concatenate(chunks, axis=1)
 
 
 def _apply_rope(x: Any, positions: Any, head_dim: int, theta: float) -> Any:
@@ -127,19 +105,21 @@ def _apply_rope(x: Any, positions: Any, head_dim: int, theta: float) -> Any:
     return jnp.concatenate([out1, out2], axis=-1)
 
 
-def _blockwise_flash_attention_jax(
+def _q_chunked_attention_jax(
     q: Any,
     k: Any,
     v: Any,
     segment_ids: Any,
     n_heads: int,
     n_kv_heads: int,
+    q_block_size: int = 1024,
 ) -> Any:
-    """Pure-XLA tiled online-softmax FlashAttention (`O(block^2)` HBM per layer)."""
+    """Static prefix-sliced Q-chunked Causal+Segment Attention for fast XLA TPU execution."""
     import jax
     import jax.numpy as jnp
 
-    bsz, seq_len, _, head_dim = q.shape
+    seq_len = q.shape[1]
+    head_dim = q.shape[3]
     repeat_factor = n_heads // n_kv_heads
     if repeat_factor > 1:
         k_exp = jnp.repeat(k, repeat_factor, axis=2)
@@ -147,84 +127,34 @@ def _blockwise_flash_attention_jax(
     else:
         k_exp, v_exp = k, v
 
-    q_block = _pick_block_size(seq_len, preferred=512)
-    kv_block = _pick_block_size(seq_len, preferred=512)
-    if q_block == seq_len and kv_block == seq_len and seq_len <= 512:
-        # Small sequences (e.g. dummy init 512) fit in a single tile cleanly.
-        pass
-
-    n_q = seq_len // q_block
-    n_kv = seq_len // kv_block
     scale = jnp.asarray(head_dim**-0.5, dtype=jnp.float32)
+    out_chunks: list[Any] = []
 
-    q_blocks = q.reshape(bsz, n_q, q_block, n_heads, head_dim).transpose(1, 0, 2, 3, 4)
-    k_blocks = k_exp.reshape(bsz, n_kv, kv_block, n_heads, head_dim).transpose(1, 0, 2, 3, 4)
-    v_blocks = v_exp.reshape(bsz, n_kv, kv_block, n_heads, head_dim).transpose(1, 0, 2, 3, 4)
-    q_segs = segment_ids.reshape(bsz, n_q, q_block).transpose(1, 0, 2)
-    kv_segs = segment_ids.reshape(bsz, n_kv, kv_block).transpose(1, 0, 2)
+    for q_start in range(0, seq_len, q_block_size):
+        q_end = min(seq_len, q_start + q_block_size)
+        q_blk = q[:, q_start:q_end]
+        k_pref = k_exp[:, :q_end]
+        v_pref = v_exp[:, :q_end]
 
-    q_indices = jnp.arange(n_q, dtype=jnp.int32)
-    kv_indices = jnp.arange(n_kv, dtype=jnp.int32)
-    pos_q_base = jnp.arange(q_block, dtype=jnp.int32)
-    pos_kv_base = jnp.arange(kv_block, dtype=jnp.int32)
+        q_pos = jnp.arange(q_start, q_end, dtype=jnp.int32)[None, None, :, None]
+        kv_pos = jnp.arange(0, q_end, dtype=jnp.int32)[None, None, None, :]
+        q_seg = segment_ids[:, None, q_start:q_end, None]
+        kv_seg = segment_ids[:, None, None, :q_end]
+        allowed = (kv_pos <= q_pos) & (q_seg == kv_seg)
 
-    @jax.checkpoint
-    def _scan_q_block(_: None, q_inputs: tuple[Any, Any, Any]) -> tuple[None, Any]:
-        q_idx, q_blk, q_seg = q_inputs  # q_blk: (B, Bq, H, D)
-        q_start = q_idx * q_block
-        q_end = q_start + q_block - 1
-        q_pos = (q_start + pos_q_base)[None, None, :, None]
-        q_seg_4d = q_seg[:, None, :, None]
-
-        def _scan_kv_block(
-            carry: tuple[Any, Any, Any],
-            kv_inputs: tuple[Any, Any, Any, Any],
-        ) -> tuple[tuple[Any, Any, Any], None]:
-            kv_idx, k_blk, v_blk, kv_seg = kv_inputs
-            m_i, l_i, acc = carry
-            kv_start = kv_idx * kv_block
-
-            def _compute(_: None) -> tuple[Any, Any, Any]:
-                kv_pos = (kv_start + pos_kv_base)[None, None, None, :]
-                kv_seg_4d = kv_seg[:, None, None, :]
-                scores = (
-                    jnp.einsum("bqhd,bkhd->bhqk", q_blk.astype(jnp.float32), k_blk.astype(jnp.float32))
-                    * scale
-                )
-                allowed = (kv_pos <= q_pos) & (q_seg_4d == kv_seg_4d)
-                scores = jnp.where(allowed, scores, -1e9)
-
-                block_max = jnp.max(scores, axis=-1, keepdims=True)
-                m_new = jnp.maximum(m_i, block_max)
-                alpha = jnp.exp(m_i - m_new)
-                p = jnp.exp(scores - m_new) * allowed.astype(jnp.float32)
-
-                l_new = alpha * l_i + jnp.sum(p, axis=-1, keepdims=True)
-                acc_new = alpha * acc + jnp.einsum("bhqk,bkhd->bhqd", p, v_blk.astype(jnp.float32))
-                return (m_new, l_new, acc_new)
-
-            new_carry = jax.lax.cond(
-                kv_start <= q_end,
-                _compute,
-                lambda _: (m_i, l_i, acc),
-                operand=None,
+        @jax.checkpoint
+        def _attend_chunk(qb: Any, kp: Any, vp: Any, mask: Any) -> Any:
+            scores = (
+                jnp.einsum("bqhd,bkhd->bhqk", qb.astype(jnp.float32), kp.astype(jnp.float32))
+                * scale
             )
-            return new_carry, None
+            scores = jnp.where(mask, scores, -1e9)
+            probs = jax.nn.softmax(scores, axis=-1).astype(qb.dtype)
+            return jnp.einsum("bhqk,bkhd->bqhd", probs, vp)
 
-        init_m = jnp.full((bsz, n_heads, q_block, 1), -1e9, dtype=jnp.float32)
-        init_l = jnp.zeros((bsz, n_heads, q_block, 1), dtype=jnp.float32)
-        init_acc = jnp.zeros((bsz, n_heads, q_block, head_dim), dtype=jnp.float32)
+        out_chunks.append(_attend_chunk(q_blk, k_pref, v_pref, allowed))
 
-        ( _, l_final, acc_final), _ = jax.lax.scan(
-            _scan_kv_block,
-            (init_m, init_l, init_acc),
-            (kv_indices, k_blocks, v_blocks, kv_segs),
-        )
-        out_blk = (acc_final / jnp.maximum(l_final, 1e-6)).transpose(0, 2, 1, 3).astype(q.dtype)
-        return None, out_blk
-
-    _, out_blocks = jax.lax.scan(_scan_q_block, None, (q_indices, q_blocks, q_segs))
-    return out_blocks.transpose(1, 0, 2, 3, 4).reshape(bsz, seq_len, n_heads, head_dim)
+    return out_chunks[0] if len(out_chunks) == 1 else jnp.concatenate(out_chunks, axis=1)
 
 
 def _splash_or_blockwise_attention(
@@ -290,13 +220,14 @@ def _splash_or_blockwise_attention(
         )
         return jnp.transpose(out_t, (0, 2, 1, 3))
 
-    return _blockwise_flash_attention_jax(
+    return _q_chunked_attention_jax(
         q=q,
         k=k,
         v=v,
         segment_ids=segment_ids,
         n_heads=n_heads,
         n_kv_heads=n_kv_heads,
+        q_block_size=1024,
     )
 
 
