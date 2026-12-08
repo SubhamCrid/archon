@@ -279,7 +279,7 @@ def run_pretrain(
         model_cfg,
         dtype_name=str(pretrain_cfg.get("dtype", "bfloat16")),
         use_remat=True,
-        use_splash=(jax.default_backend() == "tpu"),
+        use_splash=False,
     )
 
     def lr_schedule(step: Any) -> Any:
@@ -329,7 +329,8 @@ def run_pretrain(
     )
     if restored_dir is not None:
         checkpointer = ocp.PyTreeCheckpointer()
-        restored = checkpointer.restore(str(restored_dir / "orbax"))
+        template = {"params": jax.device_get(params), "opt_state": jax.device_get(opt_state)}
+        restored = checkpointer.restore(str(restored_dir / "orbax"), item=template)
         params = restored["params"]
         opt_state = restored["opt_state"]
         meta = json.loads((restored_dir / "trainer_meta.json").read_text(encoding="utf-8"))
@@ -453,7 +454,11 @@ def run_pretrain(
                 )
                 restored_smoke = _try_download_latest_checkpoint(ckpt_root, remote_prefix, hf_repo, hf_token)
                 assert restored_smoke is not None, "Smoke checkpoint save/restore failed"
-                restored_tree = ocp.PyTreeCheckpointer().restore(str(restored_smoke / "orbax"))
+                smoke_template = {"params": jax.device_get(params), "opt_state": jax.device_get(opt_state)}
+                restored_tree = ocp.PyTreeCheckpointer().restore(
+                    str(restored_smoke / "orbax"),
+                    item=smoke_template,
+                )
                 params = jax.device_put(restored_tree["params"], replicated_sharding)
                 opt_state = jax.device_put(restored_tree["opt_state"], replicated_sharding)
                 print(f"[smoke] Verified Orbax checkpoint roundtrip at step={step}, loss={last_loss:.4f}")
