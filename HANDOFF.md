@@ -75,13 +75,16 @@
 - `pyproject.toml` updated (removed `jax[tpu]` overwrite hazard on Kaggle TPU).
 - `configs/archon_150m.yaml` and `src/archon/config.py` aligned to `20B WSD`, `6%` Hinglish, `2048 -> 4096` curriculum, `micro_batch=4/chip × 4 accum`, and `creator: "Subham Roy"`.
 - `src/archon/protocol.py` fixed (`Subham Roy` identity, `<|bos|>`, Jinja `<|tool_response|>` parity).
-- **Phase 1 & M1 Code Implemented (`19/19` local `pytest` passing):**
+- **Phase 1 & M1 Code Implemented (`21/21` local `pytest` passing):**
   - `src/archon/tokenizer/train_tokenizer.py` (`[\p{L}\p{M}]+` + `\p{N}{1,3}` + `ByteLevel(use_regex=False)`, ~450 MB UTF-8 byte-balanced corpus) & `check_fertility.py` (`--strict` M0 gate + matra integrity check).
   - `src/archon/data/pack_shards.py` (`BUCKET_SOURCES` verified schemas, `bos_id` + `eos_id` packing, `on_shard_flushed` callback, fail-on-zero-docs) & `scripts/kaggle_m0_prepare.py` (shard-by-shard HF upload/delete, `state.json` resume, `--pilot-3b`).
   - `scripts/kaggle_bootstrap.py` (pins Kaggle preinstalled `jax`/`libtpu`) & `kaggle/m0_prepare` + `kaggle/pretrain_tpu` metadata (`subhamcrid`, `SubhamCrid/archon-artifacts`).
   - `src/archon/data/stream_loader.py` (`/tmp/archon_cache/` prefetch + immediate delete + cursor resume), `src/archon/model/transformer.py` (Q-chunked FlashAttention + `remat` + segment-reset RoPE), `src/archon/train/losses.py` (chunked CE), `src/archon/train/pretrain.py` + `scripts/kaggle_pretrain.py` (WSD + 4-domain val eval + 25m Orbax/HF sync + `495`m clean exit).
+- **Phase 0 (Accounts & CLI):** Private HF repo `SubhamCrid/archon-artifacts` created, gated datasets (`bigcode/starcoderdata`, `Salesforce/xlam-function-calling-60k`) accepted, `HF_TOKEN` attached in Kaggle UI Secrets, and Kaggle CLI (`>= 1.8.0`) authenticated via `~/.kaggle/access_token` (`subhamcrid`).
+- **Phase 2 (`M0`) PASSED:** `subhamcrid/archon-m0-prepare` (`Version #5`) completed in ~3h53m; trained 440.5 MiB balanced `49,152` tokenizer + uploaded 3B pilot shards across all 7 buckets (`train` + `val`) to `SubhamCrid/archon-artifacts`.
+- **Phase 3A (`M1` Smoke) PASSED:** `subhamcrid/archon-pretrain-tpu` (`--mode smoke`) completed cleanly on `TPU v5e-8` (`JAX 0.11.0`, `8` chips, zero HBM OOM, loss `10.9647 -> 7.9185`, Orbax step-5 checkpoint roundtrip verified).
 
-### Pending Implementation & Execution Queue (Follow [docs/START_TO_END_PLAYBOOK.md](docs/START_TO_END_PLAYBOOK.md))
-1. **Phase 0 & Phase 2 (`M0`):** Walk through HF repo (`SubhamCrid/archon-artifacts`), gated dataset licenses, Kaggle Persona ID + Secrets, and `kaggle` CLI setup → run `kaggle/m0_prepare` CPU (`--pilot-3b`, Laptop OFF).
-2. **Phase 3 (`M1` Smoke + `3B` Gate):** Run 15m interactive `TPU v5e-8` smoke test → `3B` pilot pretrain (`TPU v5e-8`) + Quick Pilot SFT + `eval_bilingual.py` (`T4 x2`).
-3. **Phase 4–5 (`20B` WSD + `M5`–`M6`):** Run `20B` WSD pretraining → `offline_web_sandbox.py` + Masked SFT → RFT + DPO (`TPU v5e-8`) → `eval_bilingual.py` → `to_hf.py` → `grpo_t4.py` (`T4 x2` FP16) → GGUF + `src/archon/runtime/web_agent.py`.
+### Live Status & Pending Queue (Follow [docs/START_TO_END_PLAYBOOK.md](docs/START_TO_END_PLAYBOOK.md))
+1. **In Progress (`Phase 3B` Pretrain):** `subhamcrid/archon-pretrain-tpu` is queued/running on Kaggle `TPU v5e-8` with `PRETRAIN_MODE = "pilot-3b"` (`b605e27` Q-chunked attention + 4-domain val eval). Next chat should run `python -m kaggle kernels status subhamcrid/archon-pretrain-tpu` first!
+2. **Remaining `3B` Gate (`Phase 3B` SFT + Eval):** Implement & run Quick Pilot SFT (`TPU v5e-8`) + `eval_bilingual.py` (`T4 x2` FP16) against `pilot-3b` checkpoint, and verify **3B Gate Pass Criteria** before scaling to 20B.
+3. **Phase 4–5 (`20B` WSD + `M5`–`M6`):** Expand M0 shards to `20B` → run `20B` WSD pretraining (`ckpt-17B-plateau` saved) → `synth_t4.py` (`Qwen3-4B` FP16) + `offline_web_sandbox.py` + Masked SFT (`TPU v5e-8`) → RFT + DPO (`TPU v5e-8`) → `eval_bilingual.py` → `to_hf.py` → `grpo_t4.py` (`T4 x2` FP16) → GGUF + `src/archon/runtime/web_agent.py`.
