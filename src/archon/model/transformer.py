@@ -4,12 +4,15 @@ Key 16 GiB/chip HBM optimizations:
 - GQA 3:1 (12 Q heads, 4 KV heads, head_dim=64)
 - Document-isolated segment-reset RoPE (`theta=100000.0`)
 - `jax.checkpoint` (`remat`) around each Transformer block
-- `splash_attention` (`CausalMask` + `SegmentIds`) on TPU, with pure-JAX fallback on CPU
+- Pure-XLA Blockwise Online-Softmax FlashAttention (`jax.lax.scan` + `jax.checkpoint`),
+  keeping peak attention HBM < 50 MiB/layer on Kaggle's `TPU v5e-8` without Pallas/libtpu
+  build-date mismatches
 - Tied input/output embeddings returning `(B, T, d_model)` hidden states for chunked CE
 """
 
 from __future__ import annotations
 
+import os
 from typing import Any
 
 import numpy as np
@@ -44,6 +47,67 @@ def compute_segment_positions_jax(segment_ids: Any) -> Any:
     return idx - start_indices
 
 
+def _pick_block_size(seq_len: int, preferred: int = 512) -> int:
+    for candidate in (preferred, 256, 128, 64, 32, 16, 8, 4, 2, 1):
+        if candidate <= seq_len and seq_len % candidate == 0:
+            return candidate
+    return 1
+
+
+def blockwise_flash_attention_np(
+    q: np.ndarray,
+    k: np.ndarray,
+    v: np.ndarray,
+    segment_ids: np.ndarray,
+    q_block_size: int = 4,
+    kv_block_size: int = 4,
+) -> np.ndarray:
+    """Pure-NumPy reference for blockwise online-softmax causal+segment attention."""
+    bsz, seq_len, n_heads, head_dim = q.shape
+    n_kv_heads = k.shape[2]
+    repeat_factor = n_heads // n_kv_heads
+    k_exp = np.repeat(k, repeat_factor, axis=2) if repeat_factor > 1 else k
+    v_exp = np.repeat(v, repeat_factor, axis=2) if repeat_factor > 1 else v
+
+    scale = head_dim**-0.5
+    out = np.zeros((bsz, seq_len, n_heads, head_dim), dtype=np.float32)
+
+    for q_start in range(0, seq_len, q_block_size):
+        q_end = min(seq_len, q_start + q_block_size)
+        q_blk = q[:, q_start:q_end].astype(np.float32)  # (B, Bq, H, D)
+        q_pos = np.arange(q_start, q_end)[None, None, :, None]
+        q_seg = segment_ids[:, None, q_start:q_end, None]
+
+        m_i = np.full((bsz, n_heads, q_end - q_start, 1), -1e9, dtype=np.float32)
+        l_i = np.zeros((bsz, n_heads, q_end - q_start, 1), dtype=np.float32)
+        acc = np.zeros((bsz, n_heads, q_end - q_start, head_dim), dtype=np.float32)
+
+        for kv_start in range(0, q_end, kv_block_size):
+            kv_end = min(seq_len, kv_start + kv_block_size)
+            k_blk = k_exp[:, kv_start:kv_end].astype(np.float32)
+            v_blk = v_exp[:, kv_start:kv_end].astype(np.float32)
+            kv_pos = np.arange(kv_start, kv_end)[None, None, None, :]
+            kv_seg = segment_ids[:, None, None, kv_start:kv_end]
+
+            scores = np.einsum("bqhd,bkhd->bhqk", q_blk, k_blk) * scale
+            allowed = (kv_pos <= q_pos) & (q_seg == kv_seg)
+            scores = np.where(allowed, scores, -1e9)
+
+            block_max = np.max(scores, axis=-1, keepdims=True)
+            m_new = np.maximum(m_i, block_max)
+            alpha = np.exp(m_i - m_new)
+            p = np.exp(scores - m_new) * allowed
+
+            l_new = alpha * l_i + np.sum(p, axis=-1, keepdims=True)
+            acc = alpha * acc + np.einsum("bhqk,bkhd->bhqd", p, v_blk)
+            m_i, l_i = m_new, l_new
+
+        block_out = acc / np.maximum(l_i, 1e-6)
+        out[:, q_start:q_end] = np.transpose(block_out, (0, 2, 1, 3))
+
+    return out
+
+
 def _apply_rope(x: Any, positions: Any, head_dim: int, theta: float) -> Any:
     """Apply NeoX-style rotary position embeddings to `(B, T, H, D)` tensors."""
     import jax.numpy as jnp
@@ -52,7 +116,7 @@ def _apply_rope(x: Any, positions: Any, head_dim: int, theta: float) -> Any:
     inv_freq = 1.0 / (
         theta ** (jnp.arange(0, head_dim, 2, dtype=jnp.float32) / float(head_dim))
     )
-    freqs = positions[..., None].astype(jnp.float32) * inv_freq[None, None, :]  # (B, T, D/2)
+    freqs = positions[..., None].astype(jnp.float32) * inv_freq[None, None, :]
     cos = jnp.cos(freqs)[:, :, None, :].astype(x.dtype)
     sin = jnp.sin(freqs)[:, :, None, :].astype(x.dtype)
 
@@ -63,20 +127,19 @@ def _apply_rope(x: Any, positions: Any, head_dim: int, theta: float) -> Any:
     return jnp.concatenate([out1, out2], axis=-1)
 
 
-def _splash_or_fallback_attention(
+def _blockwise_flash_attention_jax(
     q: Any,
     k: Any,
     v: Any,
     segment_ids: Any,
     n_heads: int,
     n_kv_heads: int,
-    use_splash: bool = True,
 ) -> Any:
-    """Compute causal document-isolated attention via TPU Splash Attention or pure JAX."""
+    """Pure-XLA tiled online-softmax FlashAttention (`O(block^2)` HBM per layer)."""
     import jax
     import jax.numpy as jnp
 
-    batch, seq_len, _, head_dim = q.shape
+    bsz, seq_len, _, head_dim = q.shape
     repeat_factor = n_heads // n_kv_heads
     if repeat_factor > 1:
         k_exp = jnp.repeat(k, repeat_factor, axis=2)
@@ -84,16 +147,120 @@ def _splash_or_fallback_attention(
     else:
         k_exp, v_exp = k, v
 
-    if use_splash and jax.default_backend() == "tpu" and seq_len >= 128 and seq_len % 128 == 0:
+    q_block = _pick_block_size(seq_len, preferred=512)
+    kv_block = _pick_block_size(seq_len, preferred=512)
+    if q_block == seq_len and kv_block == seq_len and seq_len <= 512:
+        # Small sequences (e.g. dummy init 512) fit in a single tile cleanly.
+        pass
+
+    n_q = seq_len // q_block
+    n_kv = seq_len // kv_block
+    scale = jnp.asarray(head_dim**-0.5, dtype=jnp.float32)
+
+    q_blocks = q.reshape(bsz, n_q, q_block, n_heads, head_dim).transpose(1, 0, 2, 3, 4)
+    k_blocks = k_exp.reshape(bsz, n_kv, kv_block, n_heads, head_dim).transpose(1, 0, 2, 3, 4)
+    v_blocks = v_exp.reshape(bsz, n_kv, kv_block, n_heads, head_dim).transpose(1, 0, 2, 3, 4)
+    q_segs = segment_ids.reshape(bsz, n_q, q_block).transpose(1, 0, 2)
+    kv_segs = segment_ids.reshape(bsz, n_kv, kv_block).transpose(1, 0, 2)
+
+    q_indices = jnp.arange(n_q, dtype=jnp.int32)
+    kv_indices = jnp.arange(n_kv, dtype=jnp.int32)
+    pos_q_base = jnp.arange(q_block, dtype=jnp.int32)
+    pos_kv_base = jnp.arange(kv_block, dtype=jnp.int32)
+
+    @jax.checkpoint
+    def _scan_q_block(_: None, q_inputs: tuple[Any, Any, Any]) -> tuple[None, Any]:
+        q_idx, q_blk, q_seg = q_inputs  # q_blk: (B, Bq, H, D)
+        q_start = q_idx * q_block
+        q_end = q_start + q_block - 1
+        q_pos = (q_start + pos_q_base)[None, None, :, None]
+        q_seg_4d = q_seg[:, None, :, None]
+
+        def _scan_kv_block(
+            carry: tuple[Any, Any, Any],
+            kv_inputs: tuple[Any, Any, Any, Any],
+        ) -> tuple[tuple[Any, Any, Any], None]:
+            kv_idx, k_blk, v_blk, kv_seg = kv_inputs
+            m_i, l_i, acc = carry
+            kv_start = kv_idx * kv_block
+
+            def _compute(_: None) -> tuple[Any, Any, Any]:
+                kv_pos = (kv_start + pos_kv_base)[None, None, None, :]
+                kv_seg_4d = kv_seg[:, None, None, :]
+                scores = (
+                    jnp.einsum("bqhd,bkhd->bhqk", q_blk.astype(jnp.float32), k_blk.astype(jnp.float32))
+                    * scale
+                )
+                allowed = (kv_pos <= q_pos) & (q_seg_4d == kv_seg_4d)
+                scores = jnp.where(allowed, scores, -1e9)
+
+                block_max = jnp.max(scores, axis=-1, keepdims=True)
+                m_new = jnp.maximum(m_i, block_max)
+                alpha = jnp.exp(m_i - m_new)
+                p = jnp.exp(scores - m_new) * allowed.astype(jnp.float32)
+
+                l_new = alpha * l_i + jnp.sum(p, axis=-1, keepdims=True)
+                acc_new = alpha * acc + jnp.einsum("bhqk,bkhd->bhqd", p, v_blk.astype(jnp.float32))
+                return (m_new, l_new, acc_new)
+
+            new_carry = jax.lax.cond(
+                kv_start <= q_end,
+                _compute,
+                lambda _: (m_i, l_i, acc),
+                operand=None,
+            )
+            return new_carry, None
+
+        init_m = jnp.full((bsz, n_heads, q_block, 1), -1e9, dtype=jnp.float32)
+        init_l = jnp.zeros((bsz, n_heads, q_block, 1), dtype=jnp.float32)
+        init_acc = jnp.zeros((bsz, n_heads, q_block, head_dim), dtype=jnp.float32)
+
+        ( _, l_final, acc_final), _ = jax.lax.scan(
+            _scan_kv_block,
+            (init_m, init_l, init_acc),
+            (kv_indices, k_blocks, v_blocks, kv_segs),
+        )
+        out_blk = (acc_final / jnp.maximum(l_final, 1e-6)).transpose(0, 2, 1, 3).astype(q.dtype)
+        return None, out_blk
+
+    _, out_blocks = jax.lax.scan(_scan_q_block, None, (q_indices, q_blocks, q_segs))
+    return out_blocks.transpose(1, 0, 2, 3, 4).reshape(bsz, seq_len, n_heads, head_dim)
+
+
+def _splash_or_blockwise_attention(
+    q: Any,
+    k: Any,
+    v: Any,
+    segment_ids: Any,
+    n_heads: int,
+    n_kv_heads: int,
+    use_splash: bool = False,
+) -> Any:
+    """Compute causal document-isolated attention safely on TPU and CPU."""
+    import jax
+    import jax.numpy as jnp
+
+    seq_len = q.shape[1]
+    if (
+        use_splash
+        and os.environ.get("ARCHON_USE_SPLASH", "0") == "1"
+        and jax.default_backend() == "tpu"
+        and seq_len >= 128
+        and seq_len % 128 == 0
+    ):
         from jax.experimental.pallas.ops.tpu import splash_attention
+
+        repeat_factor = n_heads // n_kv_heads
+        k_exp = jnp.repeat(k, repeat_factor, axis=2) if repeat_factor > 1 else k
+        v_exp = jnp.repeat(v, repeat_factor, axis=2) if repeat_factor > 1 else v
 
         causal_mask = splash_attention.CausalMask(shape=(seq_len, seq_len))
         multi_mask = splash_attention.MultiHeadMask(masks=[causal_mask] * n_heads)
         block_size = 512 if seq_len % 512 == 0 else 128
-        if hasattr(splash_attention.BlockSizes, "get_default"):
-            block_sizes = splash_attention.BlockSizes.get_default()
-        else:
-            block_sizes = splash_attention.BlockSizes(
+        block_sizes = (
+            splash_attention.BlockSizes.get_default()
+            if hasattr(splash_attention.BlockSizes, "get_default")
+            else splash_attention.BlockSizes(
                 block_q=block_size,
                 block_kv=block_size,
                 block_kv_compute=block_size,
@@ -103,6 +270,7 @@ def _splash_or_fallback_attention(
                 block_q_dq=block_size,
                 block_kv_dq=block_size,
             )
+        )
         kernel = splash_attention.make_splash_mha(
             mask=multi_mask,
             head_shards=1,
@@ -110,34 +278,33 @@ def _splash_or_fallback_attention(
             block_sizes=block_sizes,
         )
 
-        q_t = jnp.transpose(q, (0, 2, 1, 3))  # (B, H, T, D)
-        k_t = jnp.transpose(k_exp, (0, 2, 1, 3))
-        v_t = jnp.transpose(v_exp, (0, 2, 1, 3))
-
         def _single_item(q_i: Any, k_i: Any, v_i: Any, seg_i: Any) -> Any:
-            seg = splash_attention.SegmentIds(q=seg_i, kv=seg_i)
-            res = kernel(q_i, k_i, v_i, segment_ids=seg)
+            res = kernel(q_i, k_i, v_i, segment_ids=splash_attention.SegmentIds(q=seg_i, kv=seg_i))
             return res[0] if isinstance(res, tuple) else res
 
-        out_t = jax.vmap(_single_item)(q_t, k_t, v_t, segment_ids)
+        out_t = jax.vmap(_single_item)(
+            jnp.transpose(q, (0, 2, 1, 3)),
+            jnp.transpose(k_exp, (0, 2, 1, 3)),
+            jnp.transpose(v_exp, (0, 2, 1, 3)),
+            segment_ids,
+        )
         return jnp.transpose(out_t, (0, 2, 1, 3))
 
-    # Pure-JAX causal + segment fallback (CPU tests / non-TPU backends).
-    scale = jnp.asarray(head_dim**-0.5, dtype=jnp.float32)
-    scores = jnp.einsum("bthd,bshd->bhts", q.astype(jnp.float32), k_exp.astype(jnp.float32)) * scale
-    causal = jnp.tril(jnp.ones((seq_len, seq_len), dtype=bool))[None, None, :, :]
-    same_seg = segment_ids[:, None, :, None] == segment_ids[:, None, None, :]
-    allowed = causal & same_seg
-    scores = jnp.where(allowed, scores, -1e9)
-    probs = jax.nn.softmax(scores, axis=-1).astype(v_exp.dtype)
-    return jnp.einsum("bhts,bshd->bthd", probs, v_exp)
+    return _blockwise_flash_attention_jax(
+        q=q,
+        k=k,
+        v=v,
+        segment_ids=segment_ids,
+        n_heads=n_heads,
+        n_kv_heads=n_kv_heads,
+    )
 
 
 def build_archon_flax_module(
     cfg: ModelConfig,
     dtype_name: str = "bfloat16",
     use_remat: bool = True,
-    use_splash: bool = True,
+    use_splash: bool = False,
 ) -> Any:
     """Construct the Flax Linen `ArchonTransformer` matching `ModelConfig`."""
     import jax.numpy as jnp
@@ -191,7 +358,7 @@ def build_archon_flax_module(
             q = _apply_rope(q, positions, cfg.head_dim, cfg.rope_theta)
             k = _apply_rope(k, positions, cfg.head_dim, cfg.rope_theta)
 
-            attn_out = _splash_or_fallback_attention(
+            attn_out = _splash_or_blockwise_attention(
                 q=q,
                 k=k,
                 v=v,

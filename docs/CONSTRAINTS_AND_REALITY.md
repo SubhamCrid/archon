@@ -35,7 +35,7 @@ Every hard constraint below was verified against hardware specs, Hugging Face sc
 - **Why Naive Batching OOMs Immediately:**
   - At `global_batch_size=128` (`16` seqs/chip × `4096` = `65,536` tokens/chip), a `float32` logits tensor (`65,536 × 49,152 × 4 bytes`) is **12.0 GiB per chip** (plus softmax/grad copy = ~24 GiB > 16 GiB HBM), and naive attention scores (`16 × 12 × 4096 × 4096 × 4`) are **12.0 GiB per layer**.
   - **Mandatory Solutions:**
-    1. `jax.experimental.pallas.ops.tpu.splash_attention` (`CausalMask` + `SegmentIds`) for block-sparse fused attention.
+    1. **Pure-XLA Blockwise Online-Softmax FlashAttention** (`jax.lax.scan` + `jax.checkpoint` over `512×512` causal+segment tiles) — avoids materializing `4096×4096` scores in HBM (`< 50 MiB/layer`) *and* avoids Kaggle TPU's `Pallas requires libtpu <= 1 month old` mismatch (`JAX 0.11.0` + `Jun 2025 libtpu`). *(Optional `ARCHON_USE_SPLASH=1` keeps `splash_attention` available if Kaggle updates `libtpu`.)*
     2. `jax.checkpoint` (`remat`) around Transformer blocks.
     3. **Microbatch gradient accumulation:** `micro_batch_size_per_chip = 4` × `grad_accum_steps = 4` at `4096` (or `8 × 2` at `2048`).
     4. **Chunked Cross-Entropy (`chunk_size=1024`)** in `float32`, cutting peak logits HBM from 12 GiB to < 0.8 GiB.

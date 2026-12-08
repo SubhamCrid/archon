@@ -52,7 +52,7 @@ All tests must pass before `git push`.
 
 ## 4. Phase 3: M1 TPU Build & 3B-Token End-to-End Validation Gate
 
-Build & locally unit-test `stream_loader.py`, `transformer.py` (`splash_attention` + `remat` + segment-reset RoPE), `losses.py` (chunked CE `chunk_size=1024`), and `pretrain.py` (WSD + 25m checkpointing + 8h15m exit).
+Build & locally unit-test `stream_loader.py`, `transformer.py` (Pure-XLA blockwise FlashAttention + `remat` + segment-reset RoPE), `losses.py` (chunked CE `chunk_size=1024`), and `pretrain.py` (WSD + 25m checkpointing + 8h15m exit).
 
 ### Step 3A: 15-Minute Interactive TPU Smoke Test (Laptop ON briefly)
 Run `scripts/kaggle_pretrain.py --mode smoke`:

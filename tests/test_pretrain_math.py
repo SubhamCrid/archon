@@ -8,7 +8,7 @@ import numpy as np
 
 from archon.config import load_yaml_config
 from archon.data.pack_shards import compute_segment_ids
-from archon.model.transformer import compute_segment_positions_np
+from archon.model.transformer import blockwise_flash_attention_np, compute_segment_positions_np
 from archon.train.losses import chunked_cross_entropy_np
 from archon.train.pretrain import build_wsd_plan, compute_wsd_lr
 from scripts.kaggle_bootstrap import build_pip_install_cmd
@@ -79,3 +79,33 @@ def test_kaggle_bootstrap_never_installs_jax_tpu(tmp_path: Path) -> None:
     assert "libtpu" not in joined
     assert "-c" in cmd
     assert "flax>=0.8.5" in cmd
+
+
+def test_blockwise_flash_attention_matches_full_attention() -> None:
+    rng = np.random.default_rng(11)
+    bsz, seq_len, n_heads, n_kv_heads, head_dim = 2, 12, 6, 2, 8
+    q = rng.normal(size=(bsz, seq_len, n_heads, head_dim)).astype(np.float32)
+    k = rng.normal(size=(bsz, seq_len, n_kv_heads, head_dim)).astype(np.float32)
+    v = rng.normal(size=(bsz, seq_len, n_kv_heads, head_dim)).astype(np.float32)
+    seg_ids = np.array(
+        [
+            [0, 0, 0, 0, 1, 1, 1, 2, 2, 2, 2, 2],
+            [0, 0, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2],
+        ],
+        dtype=np.int32,
+    )
+
+    # Full-matrix reference causal + segment-isolated GQA attention
+    k_exp = np.repeat(k, n_heads // n_kv_heads, axis=2)
+    v_exp = np.repeat(v, n_heads // n_kv_heads, axis=2)
+    scores = np.einsum("bqhd,bkhd->bhqk", q, k_exp) * (head_dim**-0.5)
+    causal = np.tril(np.ones((seq_len, seq_len), dtype=bool))[None, None, :, :]
+    same_seg = seg_ids[:, None, :, None] == seg_ids[:, None, None, :]
+    scores = np.where(causal & same_seg, scores, -1e9)
+    scores = scores - np.max(scores, axis=-1, keepdims=True)
+    probs = np.exp(scores)
+    probs = probs / np.sum(probs, axis=-1, keepdims=True)
+    expected = np.einsum("bhqk,bkhd->bqhd", probs, v_exp)
+
+    actual = blockwise_flash_attention_np(q, k, v, seg_ids, q_block_size=4, kv_block_size=4)
+    assert np.max(np.abs(actual - expected)) < 1e-5

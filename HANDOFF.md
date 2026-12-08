@@ -18,7 +18,7 @@
 4. **Pretrain Scale & LR Schedule:**
    - **Pilot Gate:** `3B` tokens.
    - **Primary Full Run:** `20B` tokens using **WSD** (Warmup `2000` steps → Stable plateau `peak_lr=6e-4` to `17B` → Decay to `min_lr=6e-5` across `17B–20B`). Pre-decay `17B` checkpoint stays branchable to extend to `30B` if desired.
-   - **16 GiB HBM-safe batching:** `global_batch_size=128` (`micro_batch_size_per_chip=4 × grad_accum_steps=4` at `4096`), `splash_attention` + `remat` + chunked cross-entropy (`chunk_size=1024`).
+   - **16 GiB HBM-safe batching:** `global_batch_size=128` (`micro_batch_size_per_chip=4 × grad_accum_steps=4` at `4096`), Pure-XLA blockwise online-softmax FlashAttention + `remat` + chunked cross-entropy (`chunk_size=1024`).
 5. **Tokenizer & Protocol ([src/archon/protocol.py](src/archon/protocol.py)):**
    - Custom **`49,152`-vocab** `NFC` + explicit `Split` (`[\p{L}\p{M}]+` + `\p{N}{1,3}`) + `ByteLevel(use_regex=False)` BPE trained on a **~450 MB UTF-8 byte-balanced corpus**.
    - Atomic special tokens: `<|pad|>`, `<|bos|>`, `<|eos|>`, `<|im_start|>`, `<|im_end|>`, `<|tool_call|>`, `<|/tool_call|>`, `<|tool_response|>`, `<|/tool_response|>`, `<|reserved_0..3|>`.
@@ -79,7 +79,7 @@
   - `src/archon/tokenizer/train_tokenizer.py` (`[\p{L}\p{M}]+` + `\p{N}{1,3}` + `ByteLevel(use_regex=False)`, ~450 MB UTF-8 byte-balanced corpus) & `check_fertility.py` (`--strict` M0 gate + matra integrity check).
   - `src/archon/data/pack_shards.py` (`BUCKET_SOURCES` verified schemas, `bos_id` + `eos_id` packing, `on_shard_flushed` callback, fail-on-zero-docs) & `scripts/kaggle_m0_prepare.py` (shard-by-shard HF upload/delete, `state.json` resume, `--pilot-3b`).
   - `scripts/kaggle_bootstrap.py` (pins Kaggle preinstalled `jax`/`libtpu`) & `kaggle/m0_prepare` + `kaggle/pretrain_tpu` metadata (`subhamcrid`, `SubhamCrid/archon-artifacts`).
-  - `src/archon/data/stream_loader.py` (`/tmp/archon_cache/` prefetch + immediate delete + cursor resume), `src/archon/model/transformer.py` (`splash_attention` + `remat` + segment-reset RoPE), `src/archon/train/losses.py` (chunked CE), `src/archon/train/pretrain.py` + `scripts/kaggle_pretrain.py` (WSD + 25m Orbax/HF sync + `495`m clean exit).
+  - `src/archon/data/stream_loader.py` (`/tmp/archon_cache/` prefetch + immediate delete + cursor resume), `src/archon/model/transformer.py` (Pure-XLA blockwise FlashAttention + `remat` + segment-reset RoPE), `src/archon/train/losses.py` (chunked CE), `src/archon/train/pretrain.py` + `scripts/kaggle_pretrain.py` (WSD + 25m Orbax/HF sync + `495`m clean exit).
 
 ### Pending Implementation & Execution Queue (Follow [docs/START_TO_END_PLAYBOOK.md](docs/START_TO_END_PLAYBOOK.md))
 1. **Phase 0 & Phase 2 (`M0`):** Walk through HF repo (`SubhamCrid/archon-artifacts`), gated dataset licenses, Kaggle Persona ID + Secrets, and `kaggle` CLI setup → run `kaggle/m0_prepare` CPU (`--pilot-3b`, Laptop OFF).
