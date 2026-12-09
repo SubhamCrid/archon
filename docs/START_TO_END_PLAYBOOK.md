@@ -52,9 +52,10 @@ All tests must pass before `git push`.
 
 ## 4. Phase 3: M1 TPU Build & 3B-Token End-to-End Validation Gate
 
-Build & locally unit-test `stream_loader.py`, `transformer.py` (Q-chunked attention + `remat` + segment-reset RoPE), `losses.py` (chunked CE `chunk_size=1024`), and `pretrain.py` (WSD + 4-domain val eval + 25m checkpointing + 8h15m exit).
+Build & locally unit-test `stream_loader.py` (`prefetch_shards=8`), `transformer.py` (GQA-native BF16-MXU Q-chunked attention + `SplashAttention` probe + selective `remat_every_n`), `losses.py` (BF16-MXU chunked CE with `float32` accumulation), and `pretrain.py` (compile-time HBM auto-selector + async batch/HF pipeline + WSD + 4-domain val eval + 8h15m exit).
 
-### Step 3A: 15-Minute Interactive TPU Smoke Test (Laptop ON briefly)
+### Step 3A: TPU Smoke Verification & Real Throughput Measurement
+*(Note: Because interactive `/edit` TPU sessions also wait in `#500–#600` queues, never waste a queue on a standalone smoke test after `M1`; `pretrain.py` runs compile-time `memory_analysis()` auto-selection and logs live `tokens/sec` inside real runs.)*
 Run `scripts/kaggle_pretrain.py --mode smoke`:
 - Confirms `8` TPU v5e chips visible (Kaggle's preinstalled `jax` + `libtpu` untouched).
 - Confirms `micro_batch=4/chip, seq_len=4096` executes 10 steps with **zero HBM OOM** and overfits 1 batch cleanly.
@@ -73,7 +74,7 @@ Run `scripts/kaggle_pretrain.py --mode smoke`:
 ## 5. Phase 4: Full `20B` WSD Pretrain & Post-Training Stack (`M2`–`M6`)
 
 1. **Full M0 Shard Prep (Kaggle CPU, Laptop OFF):** Stream & upload remaining shards up to `20B` tokens (~40 GB on HF Hub, or `30B` = ~60 GB if extending later).
-2. **`20B` WSD Pretraining (`TPU v5e-8`, Laptop OFF, ~13–22h total across 2–3 commits):**
+2. **`20B` WSD Pretraining (`TPU v5e-8`, Laptop OFF, ~2–3 sessions depending on measured `tokens/sec`):**
    - **0B → 16B:** `seq_len=2048` (Stage 1, `80%`), stable LR `6e-4`.
    - **16B → 17B:** Transition to `seq_len=4096` (Stage 2), still on stable LR `6e-4`. Save branchable **`ckpt-17B-plateau`** on HF Hub!
    - **17B → 20B:** Decay `6e-4 → 6e-5` at `seq_len=4096`. *(If later expanding to `30B`, branch directly from `ckpt-17B-plateau` to `27B` stable → `30B` decay.)*

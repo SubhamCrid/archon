@@ -10,7 +10,14 @@ from archon.config import load_yaml_config
 from archon.data.pack_shards import compute_segment_ids
 from archon.model.transformer import compute_segment_positions_np, q_chunked_attention_np
 from archon.train.losses import chunked_cross_entropy_np
-from archon.train.pretrain import build_wsd_plan, compute_wsd_lr
+from archon.train.pretrain import (
+    HBMProfile,
+    build_candidate_hbm_profiles,
+    build_wsd_plan,
+    compute_wsd_lr,
+    estimate_compiled_hbm_bytes,
+    select_hbm_profile,
+)
 from scripts.kaggle_bootstrap import build_pip_install_cmd
 
 
@@ -109,3 +116,54 @@ def test_blockwise_flash_attention_matches_full_attention() -> None:
 
     actual = q_chunked_attention_np(q, k, v, seg_ids, q_block_size=4)
     assert np.max(np.abs(actual - expected)) < 1e-5
+
+    for blk in (1, 3, 12):
+        blk_actual = q_chunked_attention_np(q, k, v, seg_ids, q_block_size=blk)
+        assert np.max(np.abs(blk_actual - expected)) < 1e-5
+
+
+def test_hbm_profile_selector_budget_and_oom_fallback() -> None:
+    profiles_4096 = build_candidate_hbm_profiles(
+        batch_rows=128,
+        num_chips=8,
+        base_grad_accum=4,
+        base_ce_chunk=1024,
+    )
+    assert profiles_4096[0].name == "fast_ga2_noremat"
+    assert profiles_4096[-1].name == "safe_baseline"
+    assert all(128 % (p.grad_accum_steps * 8) == 0 for p in profiles_4096)
+
+    budget_bytes = int(14.5 * (1024**3))
+
+    def _fake_probe(prof: HBMProfile) -> tuple[str, int]:
+        if prof.name == "fast_ga2_noremat":
+            raise RuntimeError("RESOURCE_EXHAUSTED: Out of memory")
+        if prof.name == "fast_ga4_noremat_noceremat":
+            return ("compiled_over", int(15.2 * (1024**3)))
+        return (f"compiled_{prof.name}", int(11.8 * (1024**3)))
+
+    chosen, compiled, hbm_bytes = select_hbm_profile(profiles_4096, _fake_probe, budget_bytes)
+    assert chosen.name == "fast_ga4_noremat"
+    assert compiled == "compiled_fast_ga4_noremat"
+    assert hbm_bytes == int(11.8 * (1024**3))
+
+
+def test_estimate_compiled_hbm_bytes_handles_none_and_alias() -> None:
+    class _MemObj:
+        temp_size_in_bytes = 8 * (1024**3)
+        argument_size_in_bytes = 2 * (1024**3)
+        output_size_in_bytes = 2 * (1024**3)
+        generated_code_size_in_bytes = 128 * (1024**2)
+        alias_size_in_bytes = 2 * (1024**3)
+
+    class _FakeCompiled:
+        def memory_analysis(self) -> _MemObj:
+            return _MemObj()
+
+    class _BrokenCompiled:
+        def memory_analysis(self) -> None:
+            raise NotImplementedError("CPU backend")
+
+    est = estimate_compiled_hbm_bytes(_FakeCompiled())
+    assert est == 10 * (1024**3) + 128 * (1024**2)
+    assert estimate_compiled_hbm_bytes(_BrokenCompiled()) is None

@@ -50,11 +50,14 @@ def chunked_cross_entropy_loss(
     embed_weight: Any,
     chunk_size: int = 1024,
     loss_mask: Any | None = None,
+    use_remat: bool = True,
+    matmul_dtype: str = "bfloat16",
 ) -> Any:
-    """Compute float32 cross-entropy in `chunk_size` slices with `jax.checkpoint`.
+    """Compute float32 cross-entropy in `chunk_size` slices with BF16 MXU matmuls.
 
-    Avoids materializing a `(B * T, vocab_size)` float32 logits tensor (~12 GiB at
-    `65,536 x 49,152`), keeping peak logits HBM < 0.8 GiB per 16 GiB TPU chip.
+    Uses `matmul_dtype` inputs with `preferred_element_type=float32` accumulation so
+    the TPU MXU runs at full speed while producing exact `float32` logits for
+    `logsumexp`, keeping peak logits HBM bounded per 16 GiB TPU chip.
     """
     import jax
     import jax.numpy as jnp
@@ -83,16 +86,23 @@ def chunked_cross_entropy_loss(
     t_chunks = flat_t.reshape(num_chunks, chunk_size)
     m_chunks = flat_m.reshape(num_chunks, chunk_size)
 
-    w_t = embed_weight.astype(jnp.float32).T
+    compute_dtype = getattr(jnp, matmul_dtype)
+    w_t = embed_weight.astype(compute_dtype).T
 
-    @jax.checkpoint
-    def _chunk_nll(carry: Any, chunk_inputs: tuple[Any, Any, Any]) -> tuple[Any, Any]:
+    def _chunk_nll_body(carry: Any, chunk_inputs: tuple[Any, Any, Any]) -> tuple[Any, Any]:
         h_c, t_c, m_c = chunk_inputs
-        logits = jnp.matmul(h_c.astype(jnp.float32), w_t)
+        logits = jax.lax.dot_general(
+            h_c.astype(compute_dtype),
+            w_t,
+            dimension_numbers=(((1,), (0,)), ((), ())),
+            preferred_element_type=jnp.float32,
+        )
         logsumexp = jax.scipy.special.logsumexp(logits, axis=-1)
         target_logits = jnp.take_along_axis(logits, t_c[:, None], axis=-1)[:, 0]
         nll = (logsumexp - target_logits) * m_c
         return carry + jnp.sum(nll), None
+
+    _chunk_nll = jax.checkpoint(_chunk_nll_body) if use_remat else _chunk_nll_body
 
     total_loss, _ = jax.lax.scan(
         _chunk_nll,

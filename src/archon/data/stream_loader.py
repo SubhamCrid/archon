@@ -1,8 +1,9 @@
 """Streaming shard loader for Archon pretraining with bounded `/tmp` cache and resume.
 
-Prefetches 1-2 `.npy` shards from Hugging Face Hub (or a local directory) into
-`/tmp/archon_cache/`, yields fixed `(B, 4096)` or Stage-1 `(2B, 2048)` `uint16`
-batches according to `pretrain.mix`, and deletes each consumed shard immediately.
+Prefetches `.npy` shards across all buckets from Hugging Face Hub (or a local
+directory) into `/tmp/archon_cache/`, yields fixed `(B, 4096)` or Stage-1
+`(2B, 2048)` `uint16` batches according to `pretrain.mix`, and deletes each
+consumed shard immediately.
 """
 
 from __future__ import annotations
@@ -48,7 +49,7 @@ class ShardStreamLoader:
         hf_token: str | None = None,
         local_source_dir: Path | None = None,
         cache_dir: Path = Path("/tmp/archon_cache"),
-        prefetch_shards: int = 2,
+        prefetch_shards: int = 8,
         seed: int = 42,
         delete_consumed_shard: bool = True,
     ) -> None:
@@ -69,6 +70,8 @@ class ShardStreamLoader:
         self.local_source_dir = Path(local_source_dir) if local_source_dir is not None else None
         self.cache_dir = Path(cache_dir)
         self.cache_dir.mkdir(parents=True, exist_ok=True)
+        if hf_repo is not None:
+            (self.cache_dir / "_hf_dl").mkdir(parents=True, exist_ok=True)
         self.prefetch_shards = max(1, int(prefetch_shards))
         self.delete_consumed_shard = delete_consumed_shard
 
@@ -81,7 +84,7 @@ class ShardStreamLoader:
         self._active_arrays: dict[str, np.ndarray] = {}
         self._active_paths: dict[str, Path] = {}
         self._prefetch_futures: dict[tuple[str, int], Future[Path]] = {}
-        self._executor = ThreadPoolExecutor(max_workers=self.prefetch_shards)
+        self._executor = ThreadPoolExecutor(max_workers=min(8, self.prefetch_shards))
 
         for bucket in self.buckets:
             manifest = self._load_manifest(bucket)
@@ -90,6 +93,18 @@ class ShardStreamLoader:
                 raise RuntimeError(f"Bucket {bucket!r} ({split}) has zero shards in manifest.")
             self.manifests[bucket] = shards
             self.cursors[bucket] = BucketCursor()
+
+        if self.prefetch_shards > 1:
+            self._prewarm_next_shards()
+
+    def _prewarm_next_shards(self) -> None:
+        """Schedule initial/upcoming shard downloads across buckets without blocking."""
+        for bucket in self.buckets:
+            if len(self._prefetch_futures) >= self.prefetch_shards:
+                break
+            if bucket not in self._active_arrays:
+                idx = self.cursors[bucket].shard_idx % len(self.manifests[bucket])
+                self._schedule_prefetch(bucket, idx)
 
     def _manifest_relpath(self, bucket: str) -> str:
         return f"shards/{bucket}/{self.split}/{bucket}_{self.split}_manifest.json"
@@ -248,6 +263,8 @@ class ShardStreamLoader:
         for bucket, cur in raw_cursors.items():
             if bucket in self.cursors:
                 self.cursors[bucket] = BucketCursor.from_dict(cur)
+        if self.prefetch_shards > 1:
+            self._prewarm_next_shards()
 
     def close(self) -> None:
         """Release cached shard files and shut down prefetch worker threads."""

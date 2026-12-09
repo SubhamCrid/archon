@@ -19,7 +19,7 @@ Every hard constraint below was verified against hardware specs, Hugging Face sc
   - **8 chips × 16 GiB HBM = 128 GiB total HBM** (~197 TFLOPs BF16/chip = 1,576 TFLOPs total). Each chip only holds its own data-parallel slice in **16 GiB**!
   - **~20 hours/week** quota (requires phone + Persona identity verification).
   - **9 hours max** per session; scripts must save + upload + **exit cleanly at 8h15m (`495` min)**.
-  - **Queue Reality:** `Save & Run All` / `kaggle kernels push` TPU background runs can wait in congested queues during peak hours. Use a brief **15-minute interactive smoke check** only when validating new TPU code, then launch headless commits off-peak.
+  - **Queue Reality:** Both `Save & Run All` / `kaggle kernels push` AND interactive `/edit` TPU sessions regularly wait in `#500–#600` queues during peak hours. Never waste a queue wait on a separate short test run; `pretrain.py` uses compile-time `memory_analysis()` HBM auto-selection and a startup `SplashAttention` probe so real training jobs self-verify safely before step 1.
   - **CRITICAL `pip` Rule:** **NEVER run `pip install jax[tpu]` on Kaggle TPU VMs.** Upgrading `jax` breaks Kaggle's preinstalled `libtpu` binding. Install only compatible pure-Python/Flax/Optax packages around preinstalled `jax`.
 - **`GPU T4 x2` (Synthetic SFT Gen, Verifiable GRPO, Eval):**
   - **2 × 16 GB VRAM = 32 GB total** (~130 TFLOPs FP16 total). Turing (`sm_75`): **NO native BF16 tensor cores, NO FlashAttention-2**. Always run PyTorch/vLLM/TRL on T4 in **`FP16`**, never `BF16`.
@@ -35,15 +35,15 @@ Every hard constraint below was verified against hardware specs, Hugging Face sc
 - **Why Naive Batching OOMs Immediately:**
   - At `global_batch_size=128` (`16` seqs/chip × `4096` = `65,536` tokens/chip), a `float32` logits tensor (`65,536 × 49,152 × 4 bytes`) is **12.0 GiB per chip** (plus softmax/grad copy = ~24 GiB > 16 GiB HBM), and naive attention scores (`16 × 12 × 4096 × 4096 × 4`) are **12.0 GiB per layer**.
   - **Mandatory Solutions:**
-    1. **Static Prefix-Sliced Q-Chunked Attention** (`q_block=1024`, `@jax.checkpoint` per chunk) — caps attention score memory at `<= 768 MiB` without nested `lax.scan`/`lax.cond` stalls or Kaggle TPU's `Pallas requires libtpu <= 1 month old` mismatch (`JAX 0.11.0` + `Jun 2025 libtpu`). *(Optional `ARCHON_USE_SPLASH=1` keeps `splash_attention` available if Kaggle updates `libtpu`.)*
-    2. `jax.checkpoint` (`remat`) around Transformer blocks.
-    3. **Microbatch gradient accumulation:** `micro_batch_size_per_chip = 4` × `grad_accum_steps = 4` at `4096` (or `8 × 2` at `2048`).
-    4. **Chunked Cross-Entropy (`chunk_size=1024`)** in `float32`, cutting peak logits HBM from 12 GiB to < 0.8 GiB.
+    1. **Auto-Probed `SplashAttention` + Pure-XLA GQA-Native BF16-MXU Fallback:** Probes Pallas `SplashAttention` at startup (`use_splash: "auto"`), falling back cleanly on Kaggle's `libtpu` mismatch to GQA-native grouped Q-chunked attention (`q_block=1024`, `@jax.checkpoint`, `bfloat16` MXU inputs with `float32` accumulation, zero 3× KV copy).
+    2. **Compile-Time HBM Auto-Selector (`<= 14.5 GiB/chip`):** Tests `(grad_accum, remat_every_n, ce_chunk, ce_remat)` profiles via `compiled.memory_analysis()` before step 1, disabling unnecessary block `remat` when HBM fits.
+    3. **Microbatch gradient accumulation:** `micro_batch_size_per_chip = 4` × `grad_accum_steps = 4` at `4096` (auto-scaled to `8 × 2` when HBM permits).
+    4. **BF16-MXU Chunked Cross-Entropy (`chunk_size=1024..4096`):** Accumulates logits directly in `float32` via `lax.dot_general(preferred_element_type=float32)`, cutting peak logits HBM < 0.8 GiB/chip.
 - **Disk & Shard Streaming Math:**
   - `20B` `uint16` tokens = **~40 GB** (`30B` = ~60 GB); Kaggle `/kaggle/working/` limit is **~20 GB**.
   - **M0 Rule:** Upload every ~200 MB (`100M`-token) `.npy` shard to private HF Hub immediately on flush, update `state.json`, and **delete the local `.npy`** so `/kaggle/working/` stays < 2 GB.
-  - **Training Stream Rule:** `stream_loader.py` prefetches 1–2 shards into `/tmp/archon_cache/` and deletes each shard immediately after consumption so VM disk never fills.
-  - **Orbax Checkpoint Rule:** Keep only 1–2 latest local checkpoints (~1.6–2.1 GB each), push to HF Hub every **25 min / 1000 steps**, prune older local checkpoints immediately.
+  - **Training Stream Rule:** `stream_loader.py` prefetches `8` shards (1 per bucket) into `/tmp/archon_cache/`, double-buffers `uint16` batches asynchronously to TPU (computing `segment_ids` on-device), and deletes each shard immediately after consumption.
+  - **Orbax Checkpoint Rule:** Keep only 1–2 latest local checkpoints (~1.6–2.1 GB each), push to HF Hub asynchronously in a background thread every **25 min / 1000 steps**, prune older local checkpoints immediately.
 
 ---
 

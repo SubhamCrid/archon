@@ -74,3 +74,45 @@ def test_stream_loader_curriculum_cleanup_and_resume(tmp_path: Path) -> None:
         assert np.array_equal(actual_next, expected_next)
     finally:
         resumed.close()
+
+
+def test_stream_loader_prewarm_prefetch_8_resume_parity(tmp_path: Path) -> None:
+    src_dir = tmp_path / "source"
+    cache_dir = tmp_path / "cache"
+    _create_dummy_shards(src_dir, "en_fineweb_edu", 10)
+    _create_dummy_shards(src_dir, "hi_sangraha", 100)
+    _create_dummy_shards(src_dir, "hinglish", 200)
+
+    mix = {"en_fineweb_edu": 0.5, "hi_sangraha": 0.3, "hinglish": 0.2}
+    loader = ShardStreamLoader(
+        mix=mix,
+        split="train",
+        local_source_dir=src_dir,
+        cache_dir=cache_dir,
+        prefetch_shards=8,
+        seed=19,
+        delete_consumed_shard=True,
+    )
+    try:
+        assert loader.prefetch_shards == 8
+        _ = loader.next_batch(batch_size_4096=2, target_seq_len=2048)
+        saved_state = loader.state_dict()
+        expected_next = loader.next_batch(batch_size_4096=2, target_seq_len=4096)
+    finally:
+        loader.close()
+
+    resumed = ShardStreamLoader(
+        mix=mix,
+        split="train",
+        local_source_dir=src_dir,
+        cache_dir=cache_dir,
+        prefetch_shards=8,
+        seed=99,
+        delete_consumed_shard=True,
+    )
+    try:
+        resumed.load_state_dict(saved_state)
+        actual_next = resumed.next_batch(batch_size_4096=2, target_seq_len=4096)
+        assert np.array_equal(actual_next, expected_next)
+    finally:
+        resumed.close()

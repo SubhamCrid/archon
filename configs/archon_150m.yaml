@@ -55,7 +55,12 @@ pretrain:
   beta2: 0.95
   grad_clip_norm: 1.0
   dtype: bfloat16
-  chunked_ce_size: 1024             # Avoids 12 GiB float32 logits OOM on 16 GiB TPU chip
+  chunked_ce_size: 1024             # Baseline fallback CE slice; auto-tuner scales up to 4096 when HBM permits
+  use_splash: "auto"                # Probe Pallas SplashAttention at startup; fall back cleanly to Pure-XLA GQA
+  auto_tune_hbm: true               # Select fastest compiled profile <= hbm_budget_gib before step 1
+  hbm_budget_gib: 14.5
+  prefetch_shards: 8                # 1 prefetched shard per bucket across all 7 buckets + 1 spare
+  log_every_steps: 10
   checkpoint_every_steps: 1000
   checkpoint_every_minutes: 25
   max_session_minutes: 495          # 8h15m graceful exit before Kaggle 9h limit

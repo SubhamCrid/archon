@@ -5,9 +5,12 @@ from __future__ import annotations
 import faulthandler
 import json
 import math
+import queue
 import shutil
 import sys
+import threading
 import time
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -17,11 +20,200 @@ faulthandler.enable(file=sys.stderr, all_threads=True)
 import numpy as np
 
 from archon.config import ModelConfig, load_model_config, load_yaml_config
-from archon.data.pack_shards import compute_segment_ids
 from archon.data.stream_loader import ShardStreamLoader
-from archon.model.transformer import build_archon_flax_module
+from archon.model.transformer import build_archon_flax_module, probe_splash_attention
 from archon.protocol import EOS_TOKEN
 from archon.train.losses import chunked_cross_entropy_loss
+
+
+@dataclass(frozen=True)
+class HBMProfile:
+    """Execution profile trading activation memory against TPU throughput."""
+
+    name: str
+    grad_accum_steps: int
+    remat_every_n: int
+    ce_chunk_size: int
+    ce_remat: bool
+    q_block_size: int = 1024
+
+
+def compute_segment_ids_jax(tokens: Any, eos_id: int) -> Any:
+    """Compute per-token document segment IDs on-device from EOS boundaries."""
+    import jax.numpy as jnp
+
+    is_eos = (tokens == eos_id).astype(jnp.int32)
+    return jnp.cumsum(is_eos, axis=-1) - is_eos
+
+
+def estimate_compiled_hbm_bytes(compiled: Any) -> int | None:
+    """Extract peak per-device HBM bytes from a compiled JAX executable."""
+    try:
+        mem = compiled.memory_analysis()
+    except Exception:
+        return None
+    if mem is None:
+        return None
+    temp = int(getattr(mem, "temp_size_in_bytes", 0) or 0)
+    args = int(getattr(mem, "argument_size_in_bytes", 0) or 0)
+    outs = int(getattr(mem, "output_size_in_bytes", 0) or 0)
+    code = int(getattr(mem, "generated_code_size_in_bytes", 0) or 0)
+    alias = int(getattr(mem, "alias_size_in_bytes", 0) or 0)
+    total = max(0, code + args + outs + temp - alias)
+    return total if total > 0 else None
+
+
+def build_candidate_hbm_profiles(
+    batch_rows: int,
+    num_chips: int,
+    base_grad_accum: int,
+    base_ce_chunk: int,
+) -> list[HBMProfile]:
+    """Return ordered HBM/speed profiles from fastest to guaranteed baseline."""
+    raw = [
+        HBMProfile("fast_ga2_noremat", 2, 0, 4096, False, 1024),
+        HBMProfile("fast_ga4_noremat_noceremat", 4, 0, 4096, False, 1024),
+        HBMProfile("fast_ga4_noremat", 4, 0, 4096, True, 1024),
+        HBMProfile("bal_ga2_remat2", 2, 2, 2048, True, 1024),
+        HBMProfile("bal_ga4_remat2", 4, 2, 2048, True, 1024),
+        HBMProfile("safe_baseline", base_grad_accum, 1, base_ce_chunk, True, 1024),
+    ]
+    valid: list[HBMProfile] = []
+    seen: set[tuple[int, int, int, bool, int]] = set()
+    for prof in raw:
+        if prof.grad_accum_steps <= 0:
+            continue
+        if batch_rows % (prof.grad_accum_steps * max(1, num_chips)) != 0:
+            continue
+        key = (
+            prof.grad_accum_steps,
+            prof.remat_every_n,
+            prof.ce_chunk_size,
+            prof.ce_remat,
+            prof.q_block_size,
+        )
+        if key not in seen:
+            seen.add(key)
+            valid.append(prof)
+    if not valid:
+        valid.append(HBMProfile("safe_baseline", base_grad_accum, 1, base_ce_chunk, True, 1024))
+    return valid
+
+
+def select_hbm_profile(
+    profiles: list[HBMProfile],
+    compile_probe_fn: Any,
+    hbm_budget_bytes: int,
+) -> tuple[HBMProfile, Any, int | None]:
+    """Select the fastest profile whose compiled executable fits inside `hbm_budget_bytes`."""
+    last_exc: Exception | None = None
+    for prof in profiles:
+        try:
+            compiled, hbm_bytes = compile_probe_fn(prof)
+            if hbm_bytes is None or hbm_bytes <= hbm_budget_bytes:
+                return prof, compiled, hbm_bytes
+            print(
+                f"[hbm-autotune] Skipping {prof.name}: {hbm_bytes / (1024**3):.2f} GiB > "
+                f"{hbm_budget_bytes / (1024**3):.2f} GiB budget",
+                flush=True,
+            )
+        except Exception as exc:
+            last_exc = exc
+            print(f"[hbm-autotune] Skipping {prof.name}: {exc}", flush=True)
+    if last_exc is not None:
+        raise RuntimeError("All candidate HBM profiles failed compilation") from last_exc
+    raise RuntimeError("No candidate HBM profile fit within budget")
+
+
+class _AsyncHFUploader:
+    """Single-worker background uploader so HF syncs do not pause TPU steps."""
+
+    def __init__(self) -> None:
+        self._executor = ThreadPoolExecutor(max_workers=1)
+        self._pending: Future[None] | None = None
+
+    def wait_pending(self) -> None:
+        if self._pending is not None:
+            self._pending.result()
+            self._pending = None
+
+    def submit(self, fn: Any, *args: Any, **kwargs: Any) -> None:
+        self.wait_pending()
+        self._pending = self._executor.submit(fn, *args, **kwargs)
+
+    def close(self) -> None:
+        try:
+            self.wait_pending()
+        finally:
+            self._executor.shutdown(wait=True)
+
+
+class _AsyncBatchPrefetcher:
+    """Double-buffers CPU batch prep + TPU `device_put` ahead of `train_step`."""
+
+    def __init__(
+        self,
+        next_raw_fn: Any,
+        stage1_tokens: int,
+        stage1_seq_len: int,
+        stage2_seq_len: int,
+        force_stage2: bool,
+        global_batch_4096: int,
+        initial_tokens: int,
+        put_fn: Any,
+        maxsize: int = 2,
+    ) -> None:
+        self._next_raw_fn = next_raw_fn
+        self._stage1_tokens = stage1_tokens
+        self._stage1_seq_len = stage1_seq_len
+        self._stage2_seq_len = stage2_seq_len
+        self._force_stage2 = force_stage2
+        self._global_batch_4096 = global_batch_4096
+        self._queued_tokens = initial_tokens
+        self._put_fn = put_fn
+        self._queue: queue.Queue[tuple[Any, dict[str, Any], int, int] | BaseException | None] = (
+            queue.Queue(maxsize=max(1, maxsize))
+        )
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._worker, daemon=True)
+        self._thread.start()
+
+    def _worker(self) -> None:
+        try:
+            while not self._stop.is_set():
+                use_stage2 = self._force_stage2 or (self._queued_tokens >= self._stage1_tokens)
+                seq_len = self._stage2_seq_len if use_stage2 else self._stage1_seq_len
+                raw_batch, loader_state, tokens_after = self._next_raw_fn(
+                    self._global_batch_4096, seq_len, self._queued_tokens
+                )
+                self._queued_tokens = tokens_after
+                device_batch = self._put_fn(raw_batch, seq_len)
+                item = (device_batch, loader_state, tokens_after, seq_len)
+                while not self._stop.is_set():
+                    try:
+                        self._queue.put(item, timeout=0.2)
+                        break
+                    except queue.Full:
+                        continue
+        except BaseException as exc:
+            if not self._stop.is_set():
+                self._queue.put(exc)
+
+    def next_item(self) -> tuple[Any, dict[str, Any], int, int]:
+        item = self._queue.get()
+        if isinstance(item, BaseException):
+            raise item
+        assert item is not None
+        return item
+
+    def close(self) -> None:
+        self._stop.set()
+        while not self._queue.empty():
+            try:
+                self._queue.get_nowait()
+            except queue.Empty:
+                break
+        self._thread.join(timeout=5.0)
 
 
 @dataclass(frozen=True)
@@ -169,10 +361,15 @@ def save_checkpoint_and_sync(
     hf_repo: str | None,
     hf_token: str | None,
     tag_name: str | None = None,
+    uploader: _AsyncHFUploader | None = None,
+    wait_for_upload: bool = False,
 ) -> Path:
     """Persist Orbax params/opt_state + loader cursor locally, prune old, and sync to HF."""
     import jax
     import orbax.checkpoint as ocp
+
+    if uploader is not None:
+        uploader.wait_pending()
 
     ckpt_root.mkdir(parents=True, exist_ok=True)
     step_dir = ckpt_root / f"step_{step:07d}"
@@ -196,17 +393,25 @@ def save_checkpoint_and_sync(
     _prune_old_checkpoints(ckpt_root, keep_last=2)
 
     if hf_repo:
-        _upload_dir_to_hf(step_dir, f"{remote_prefix}/step_{step:07d}", hf_repo, hf_token)
-        from huggingface_hub import HfApi
+        meta_path = ckpt_root / "latest_meta.json"
 
-        HfApi(token=hf_token).upload_file(
-            path_or_fileobj=str(ckpt_root / "latest_meta.json"),
-            path_in_repo=f"{remote_prefix}/latest_meta.json",
-            repo_id=hf_repo,
-            repo_type="dataset",
-        )
-        if tag_name:
-            _upload_dir_to_hf(step_dir, f"checkpoints/{tag_name}", hf_repo, hf_token)
+        def _sync_hf() -> None:
+            _upload_dir_to_hf(step_dir, f"{remote_prefix}/step_{step:07d}", hf_repo, hf_token)
+            from huggingface_hub import HfApi
+
+            HfApi(token=hf_token).upload_file(
+                path_or_fileobj=str(meta_path),
+                path_in_repo=f"{remote_prefix}/latest_meta.json",
+                repo_id=hf_repo,
+                repo_type="dataset",
+            )
+            if tag_name:
+                _upload_dir_to_hf(step_dir, f"checkpoints/{tag_name}", hf_repo, hf_token)
+
+        if uploader is not None and not wait_for_upload:
+            uploader.submit(_sync_hf)
+        else:
+            _sync_hf()
 
     return step_dir
 
@@ -274,11 +479,13 @@ def run_pretrain(
 
     mesh = Mesh(mesh_utils.create_device_mesh((num_chips,)), axis_names=("data",))
     replicated_sharding = NamedSharding(mesh, PartitionSpec())
+    data_sharding = NamedSharding(mesh, PartitionSpec("data", None))
+    dtype_name = str(pretrain_cfg.get("dtype", "bfloat16"))
 
-    model = build_archon_flax_module(
+    init_model = build_archon_flax_module(
         model_cfg,
-        dtype_name=str(pretrain_cfg.get("dtype", "bfloat16")),
-        use_remat=True,
+        dtype_name=dtype_name,
+        remat_every_n=1,
         use_splash=False,
     )
 
@@ -306,11 +513,12 @@ def run_pretrain(
     rng = jax.random.PRNGKey(0)
     dummy_tokens = jnp.zeros((1, 512), dtype=jnp.int32)
     dummy_segs = jnp.zeros((1, 512), dtype=jnp.int32)
-    params = model.init(rng, dummy_tokens, dummy_segs)
+    params = init_model.init(rng, dummy_tokens, dummy_segs)
     opt_state = optimizer.init(params)
 
     remote_prefix = f"checkpoints/{mode}"
     start_step = 0
+    prefetch_shards = int(pretrain_cfg.get("prefetch_shards", 8))
     loader: ShardStreamLoader | None = None
     if mode != "smoke" or hf_repo or local_shards_dir:
         loader = ShardStreamLoader(
@@ -320,6 +528,7 @@ def run_pretrain(
             hf_token=hf_token,
             local_source_dir=local_shards_dir,
             cache_dir=cache_dir,
+            prefetch_shards=prefetch_shards,
         )
 
     restored_dir = (
@@ -337,55 +546,139 @@ def run_pretrain(
         start_step = int(meta["step"])
         if loader is not None and (restored_dir / "loader_state.json").exists():
             loader.load_state_dict(json.loads((restored_dir / "loader_state.json").read_text(encoding="utf-8")))
-        print(f"[resume] Restored {mode} checkpoint at step={start_step}, loss={meta['last_loss']:.4f}")
+        print(f"[resume] Restored {mode} checkpoint at step={start_step}, loss={meta['last_loss']:.4f}", flush=True)
 
     params = jax.device_put(params, replicated_sharding)
     opt_state = jax.device_put(opt_state, replicated_sharding)
 
-    chunk_size = int(pretrain_cfg["chunked_ce_size"])
+    base_ce_chunk = int(pretrain_cfg["chunked_ce_size"])
     micro_per_chip_4096 = int(pretrain_cfg["micro_batch_size_per_chip"])
-    grad_accum_steps = int(pretrain_cfg["grad_accum_steps"])
-    global_batch_4096 = micro_per_chip_4096 * num_chips * grad_accum_steps
+    base_grad_accum = int(pretrain_cfg["grad_accum_steps"])
+    global_batch_4096 = micro_per_chip_4096 * num_chips * base_grad_accum
+    auto_tune_hbm = bool(pretrain_cfg.get("auto_tune_hbm", True))
+    hbm_budget_bytes = int(float(pretrain_cfg.get("hbm_budget_gib", 14.5)) * (1024**3))
+    use_splash_cfg = str(pretrain_cfg.get("use_splash", "auto")).lower()
 
-    def _micro_loss(p: Any, tokens_mb: Any, segs_mb: Any) -> Any:
-        hidden, embed_table = model.apply(p, tokens_mb, segs_mb)
-        targets = tokens_mb[:, 1:]
-        mask = segs_mb[:, :-1] == segs_mb[:, 1:]
-        return chunked_cross_entropy_loss(
-            hidden[:, :-1, :],
-            targets,
-            embed_table,
-            chunk_size=chunk_size,
-            loss_mask=mask,
+    splash_ok_by_seq: dict[int, bool] = {}
+    compiled_cache: dict[int, tuple[HBMProfile, Any, Any]] = {}
+
+    def _build_step_and_eval(prof: HBMProfile, seq_len: int) -> tuple[Any, Any]:
+        if seq_len not in splash_ok_by_seq:
+            if use_splash_cfg in ("true", "1", "yes"):
+                splash_ok_by_seq[seq_len] = True
+            elif use_splash_cfg == "auto":
+                batch_rows = global_batch_4096 * (2 if seq_len == 2048 else 1)
+                probe_mb = batch_rows // (prof.grad_accum_steps * num_chips)
+                splash_ok_by_seq[seq_len] = probe_splash_attention(
+                    model_cfg,
+                    micro_batch_per_chip=probe_mb,
+                    seq_len=seq_len,
+                    dtype_name=dtype_name,
+                )
+            else:
+                splash_ok_by_seq[seq_len] = False
+
+        step_model = build_archon_flax_module(
+            model_cfg,
+            dtype_name=dtype_name,
+            remat_every_n=prof.remat_every_n,
+            use_splash=splash_ok_by_seq[seq_len],
+            q_block_size=prof.q_block_size,
         )
 
-    grad_fn = jax.value_and_grad(_micro_loss)
+        def _micro_loss(p: Any, tok_u16: Any) -> Any:
+            tokens_mb = tok_u16.astype(jnp.int32)
+            segs_mb = compute_segment_ids_jax(tokens_mb, eos_id)
+            hidden, embed_table = step_model.apply(p, tokens_mb, segs_mb)
+            targets = tokens_mb[:, 1:]
+            mask = segs_mb[:, :-1] == segs_mb[:, 1:]
+            return chunked_cross_entropy_loss(
+                hidden[:, :-1, :],
+                targets,
+                embed_table,
+                chunk_size=prof.ce_chunk_size,
+                loss_mask=mask,
+                use_remat=prof.ce_remat,
+                matmul_dtype=dtype_name,
+            )
 
-    @jax.jit
-    def train_step(p: Any, opt_s: Any, batch_tokens: Any, batch_segs: Any) -> tuple[Any, Any, Any]:
-        # batch_tokens shape: (grad_accum_steps, global_micro_batch, seq_len)
-        def _accum_body(carry: tuple[Any, Any], micro: tuple[Any, Any]) -> tuple[tuple[Any, Any], None]:
-            loss_acc, grads_acc = carry
-            tok_mb, seg_mb = micro
-            loss_mb, grads_mb = grad_fn(p, tok_mb, seg_mb)
-            return (loss_acc + loss_mb, jax.tree.map(lambda a, b: a + b, grads_acc, grads_mb)), None
+        grad_fn = jax.value_and_grad(_micro_loss)
 
-        zero_grads = jax.tree.map(jnp.zeros_like, p)
-        (loss_sum, grads_sum), _ = jax.lax.scan(
-            _accum_body,
-            (jnp.asarray(0.0, dtype=jnp.float32), zero_grads),
-            (batch_tokens, batch_segs),
+        @jax.jit
+        def _train_step_single(p: Any, opt_s: Any, batch_u16: Any) -> tuple[Any, Any, Any]:
+            # batch_u16 shape: (global_batch, seq_len)
+            mean_loss, mean_grads = grad_fn(p, batch_u16)
+            updates, new_opt_s = optimizer.update(mean_grads, opt_s, p)
+            new_p = optax.apply_updates(p, updates)
+            return new_p, new_opt_s, mean_loss
+
+        @jax.jit
+        def _train_step_accum(p: Any, opt_s: Any, batch_u16: Any) -> tuple[Any, Any, Any]:
+            # batch_u16 shape: (grad_accum_steps, global_micro_batch, seq_len)
+            def _accum_body(carry: tuple[Any, Any], tok_mb: Any) -> tuple[tuple[Any, Any], None]:
+                loss_acc, grads_acc = carry
+                loss_mb, grads_mb = grad_fn(p, tok_mb)
+                return (loss_acc + loss_mb, jax.tree.map(lambda a, b: a + b, grads_acc, grads_mb)), None
+
+            zero_grads = jax.tree.map(jnp.zeros_like, p)
+            (loss_sum, grads_sum), _ = jax.lax.scan(
+                _accum_body,
+                (jnp.asarray(0.0, dtype=jnp.float32), zero_grads),
+                batch_u16,
+            )
+            inv_accum = jnp.asarray(1.0 / float(prof.grad_accum_steps), dtype=jnp.float32)
+            mean_loss = loss_sum * inv_accum
+            mean_grads = jax.tree.map(lambda g: g * inv_accum, grads_sum)
+            updates, new_opt_s = optimizer.update(mean_grads, opt_s, p)
+            new_p = optax.apply_updates(p, updates)
+            return new_p, new_opt_s, mean_loss
+
+        @jax.jit
+        def _eval_micro_loss(p: Any, tok_u16: Any) -> Any:
+            return _micro_loss(p, tok_u16)
+
+        train_fn = _train_step_single if prof.grad_accum_steps == 1 else _train_step_accum
+        return train_fn, _eval_micro_loss
+
+    def _get_compiled_for_seq(seq_len: int) -> tuple[HBMProfile, Any, Any]:
+        if seq_len in compiled_cache:
+            return compiled_cache[seq_len]
+        batch_rows = global_batch_4096 * (2 if seq_len == 2048 else 1)
+        if auto_tune_hbm and jax.default_backend() == "tpu":
+            candidates = build_candidate_hbm_profiles(
+                batch_rows=batch_rows,
+                num_chips=num_chips,
+                base_grad_accum=base_grad_accum,
+                base_ce_chunk=base_ce_chunk,
+            )
+        else:
+            candidates = [HBMProfile("safe_baseline", base_grad_accum, 1, base_ce_chunk, True, 1024)]
+
+        def _probe_compile(prof: HBMProfile) -> tuple[Any, int | None]:
+            train_fn, eval_fn = _build_step_and_eval(prof, seq_len)
+            if prof.grad_accum_steps == 1:
+                batch_shape = (batch_rows, seq_len)
+                batch_sharding = data_sharding
+            else:
+                batch_shape = (prof.grad_accum_steps, batch_rows // prof.grad_accum_steps, seq_len)
+                batch_sharding = NamedSharding(mesh, PartitionSpec(None, "data", None))
+            dummy_b = jax.ShapeDtypeStruct(batch_shape, jnp.uint16, sharding=batch_sharding)
+            compiled = train_fn.lower(params, opt_state, dummy_b).compile()
+            hbm_bytes = estimate_compiled_hbm_bytes(compiled)
+            return (compiled, eval_fn), hbm_bytes
+
+        chosen_prof, (compiled_step, eval_fn), hbm_bytes = select_hbm_profile(
+            candidates, _probe_compile, hbm_budget_bytes=hbm_budget_bytes
         )
-        inv_accum = jnp.asarray(1.0 / float(grad_accum_steps), dtype=jnp.float32)
-        mean_loss = loss_sum * inv_accum
-        mean_grads = jax.tree.map(lambda g: g * inv_accum, grads_sum)
-        updates, new_opt_s = optimizer.update(mean_grads, opt_s, p)
-        new_p = optax.apply_updates(p, updates)
-        return new_p, new_opt_s, mean_loss
-
-    @jax.jit
-    def eval_micro_loss(p: Any, tok_mb: Any, seg_mb: Any) -> Any:
-        return _micro_loss(p, tok_mb, seg_mb)
+        hbm_msg = f"{hbm_bytes / (1024**3):.2f} GiB/chip" if hbm_bytes is not None else "unknown HBM"
+        print(
+            f"[hbm-autotune] seq={seq_len} selected={chosen_prof.name} "
+            f"(accum={chosen_prof.grad_accum_steps}, remat_n={chosen_prof.remat_every_n}, "
+            f"ce={chosen_prof.ce_chunk_size}, ce_remat={chosen_prof.ce_remat}, {hbm_msg})",
+            flush=True,
+        )
+        compiled_cache[seq_len] = (chosen_prof, compiled_step, eval_fn)
+        return compiled_cache[seq_len]
 
     val_domains: dict[str, dict[str, float]] = {
         "en": {"en_fineweb_edu": 0.34, "en_cosmopedia": 0.10},
@@ -415,6 +708,7 @@ def run_pretrain(
     ckpt_every_steps = int(pretrain_cfg["checkpoint_every_steps"])
     ckpt_every_secs = float(pretrain_cfg["checkpoint_every_minutes"]) * 60.0
     eval_every_steps = int(pretrain_cfg.get("eval_every_steps", 500))
+    log_every_steps = max(1, int(pretrain_cfg.get("log_every_steps", 10)))
     max_session_secs = float(pretrain_cfg["max_session_minutes"]) * 60.0
     saved_plateau_tag = False
 
@@ -427,59 +721,112 @@ def run_pretrain(
             3, model_cfg.vocab_size, size=(global_batch_4096, 4096), dtype=np.uint16
         )
 
+    initial_tokens = loader.tokens_consumed if loader is not None else start_step * plan.tokens_per_step
+    last_loader_state: dict[str, Any] = (
+        loader.state_dict()
+        if loader is not None
+        else {"step": start_step, "tokens_consumed": initial_tokens}
+    )
+
+    def _next_raw_batch(batch_4096: int, target_seq: int, prev_tokens: int) -> tuple[np.ndarray, dict[str, Any], int]:
+        if mode == "smoke":
+            raw = smoke_fixed_batch
+            tok_after = prev_tokens + int(raw.size)
+            return raw, {"step": start_step, "tokens_consumed": tok_after}, tok_after
+        if loader is not None:
+            raw = loader.next_batch(batch_4096, target_seq_len=target_seq)
+            return raw, loader.state_dict(), loader.tokens_consumed
+        raw = smoke_fixed_batch if target_seq == 4096 else smoke_fixed_batch.reshape(-1, 2048)
+        tok_after = prev_tokens + int(raw.size)
+        return raw, {"step": start_step, "tokens_consumed": tok_after}, tok_after
+
+    def _put_batch_to_device(raw_batch: np.ndarray, target_seq: int) -> Any:
+        # Only transfer asynchronously once `target_seq` is compiled on the main thread;
+        # on the single 2048->4096 transition step, return host array for safe main-thread compile.
+        if target_seq not in compiled_cache:
+            return np.ascontiguousarray(raw_batch, dtype=np.uint16)
+        prof, _, _ = compiled_cache[target_seq]
+        if prof.grad_accum_steps == 1:
+            return jax.device_put(np.ascontiguousarray(raw_batch, dtype=np.uint16), data_sharding)
+        micro_global = raw_batch.shape[0] // prof.grad_accum_steps
+        tok_3d = np.ascontiguousarray(
+            raw_batch.reshape(prof.grad_accum_steps, micro_global, target_seq),
+            dtype=np.uint16,
+        )
+        return jax.device_put(tok_3d, NamedSharding(mesh, PartitionSpec(None, "data", None)))
+
+    # Warm initial compile on startup before starting the async prefetcher / step timer.
+    init_seq = plan.stage2_seq_len if (mode == "smoke" or initial_tokens >= plan.stage1_tokens) else plan.stage1_seq_len
+    _get_compiled_for_seq(init_seq)
+
+    uploader = _AsyncHFUploader()
+    prefetcher = _AsyncBatchPrefetcher(
+        next_raw_fn=_next_raw_batch,
+        stage1_tokens=plan.stage1_tokens,
+        stage1_seq_len=plan.stage1_seq_len,
+        stage2_seq_len=plan.stage2_seq_len,
+        force_stage2=(mode == "smoke"),
+        global_batch_4096=global_batch_4096,
+        initial_tokens=initial_tokens,
+        put_fn=_put_batch_to_device,
+        maxsize=2,
+    )
+
     step = start_step
+    last_log_time = time.monotonic()
+    last_log_step = start_step
     try:
         while step < plan.total_steps:
-            tokens_done = loader.tokens_consumed if loader is not None else step * plan.tokens_per_step
-            use_stage2 = mode == "smoke" or tokens_done >= plan.stage1_tokens
-            seq_len = plan.stage2_seq_len if use_stage2 else plan.stage1_seq_len
-
-            if mode == "smoke":
-                raw_batch = smoke_fixed_batch
-            elif loader is not None:
-                raw_batch = loader.next_batch(global_batch_4096, target_seq_len=seq_len)
+            tok_or_raw, batch_loader_state, tokens_done, seq_len = prefetcher.next_item()
+            _, compiled_step, eval_micro_loss = _get_compiled_for_seq(seq_len)
+            if isinstance(tok_or_raw, np.ndarray):
+                tok_device = _put_batch_to_device(tok_or_raw, seq_len)
             else:
-                raw_batch = smoke_fixed_batch if seq_len == 4096 else smoke_fixed_batch.reshape(-1, 2048)
+                tok_device = tok_or_raw
 
-            segs_np = compute_segment_ids(raw_batch, eos_id=eos_id)
-            micro_global = raw_batch.shape[0] // grad_accum_steps
-            tok_5d = raw_batch.reshape(grad_accum_steps, micro_global, seq_len).astype(np.int32)
-            seg_5d = segs_np.reshape(grad_accum_steps, micro_global, seq_len).astype(np.int32)
-
-            tok_sharded = jax.device_put(
-                tok_5d,
-                NamedSharding(mesh, PartitionSpec(None, "data", None)),
-            )
-            seg_sharded = jax.device_put(
-                seg_5d,
-                NamedSharding(mesh, PartitionSpec(None, "data", None)),
-            )
-
-            params, opt_state, loss_jax = train_step(params, opt_state, tok_sharded, seg_sharded)
-            last_loss = float(loss_jax)
+            params, opt_state, loss_jax = compiled_step(params, opt_state, tok_device)
+            last_loader_state = batch_loader_state
             step += 1
 
-            lr_now = compute_wsd_lr(step - 1, plan)
-            if step % 10 == 0 or mode == "smoke":
+            now = time.monotonic()
+            hit_plateau = (
+                mode == "full-20b"
+                and not saved_plateau_tag
+                and step >= plan.stable_until_steps
+            )
+            due_ckpt = (step % ckpt_every_steps == 0) or ((now - last_ckpt_time) >= ckpt_every_secs)
+            due_exit = (now - session_start) >= max_session_secs
+            due_eval = bool(val_loaders) and (step % eval_every_steps == 0 or step == plan.total_steps)
+            due_log = (step % log_every_steps == 0) or mode == "smoke"
+            is_final = step == plan.total_steps
+
+            if due_log or due_eval or due_ckpt or hit_plateau or due_exit or is_final or (mode == "smoke" and step == 5):
+                last_loss = float(loss_jax)
+
+            if due_log:
+                dt = max(1e-6, now - last_log_time)
+                d_steps = max(1, step - last_log_step)
+                sec_per_step = dt / float(d_steps)
+                tok_per_sec = float(d_steps * plan.tokens_per_step) / dt
+                last_log_time = now
+                last_log_step = step
+                lr_now = compute_wsd_lr(step - 1, plan)
                 print(
                     f"[step {step}/{plan.total_steps}] seq={seq_len} "
-                    f"tokens={loader.tokens_consumed if loader else step * plan.tokens_per_step:,} "
-                    f"lr={lr_now:.2e} loss={last_loss:.4f}",
+                    f"tokens={tokens_done:,} lr={lr_now:.2e} loss={last_loss:.4f} "
+                    f"({sec_per_step:.2f}s/step, {tok_per_sec:,.0f} tok/s)",
                     flush=True,
                 )
 
-            if val_loaders and (step % eval_every_steps == 0 or step == plan.total_steps):
-                val_micro_batch = (micro_per_chip_4096 * num_chips) if seq_len == 4096 else (micro_per_chip_4096 * num_chips)
+            if due_eval:
+                val_micro_batch = micro_per_chip_4096 * num_chips
                 val_parts: list[str] = []
                 for dom_name, v_loader in val_loaders.items():
                     v_batch = v_loader.next_batch(val_micro_batch, target_seq_len=seq_len)
-                    # If seq_len=2048, next_batch(B) returns (2B, 2048); slice first B*2 or eval full (2B, 2048)
                     if seq_len == 2048:
                         v_batch = v_batch[: val_micro_batch * 2]
-                    v_segs = compute_segment_ids(v_batch, eos_id=eos_id)
-                    v_tok_sh = jax.device_put(v_batch.astype(np.int32), NamedSharding(mesh, PartitionSpec("data", None)))
-                    v_seg_sh = jax.device_put(v_segs.astype(np.int32), NamedSharding(mesh, PartitionSpec("data", None)))
-                    v_loss = float(eval_micro_loss(params, v_tok_sh, v_seg_sh))
+                    v_tok_sh = jax.device_put(np.ascontiguousarray(v_batch, dtype=np.uint16), data_sharding)
+                    v_loss = float(eval_micro_loss(params, v_tok_sh))
                     val_parts.append(f"{dom_name}={v_loss:.4f}")
                 print(f"[eval step {step}] " + " ".join(val_parts), flush=True)
 
@@ -489,11 +836,13 @@ def run_pretrain(
                     step=step,
                     params=params,
                     opt_state=opt_state,
-                    loader_state=loader.state_dict() if loader is not None else {"step": step, "tokens_consumed": step * plan.tokens_per_step},
+                    loader_state=last_loader_state,
                     loss_val=last_loss,
                     remote_prefix=remote_prefix,
                     hf_repo=hf_repo,
                     hf_token=hf_token,
+                    uploader=uploader,
+                    wait_for_upload=True,
                 )
                 restored_smoke = _try_download_latest_checkpoint(ckpt_root, remote_prefix, hf_repo, hf_token)
                 assert restored_smoke is not None, "Smoke checkpoint save/restore failed"
@@ -504,18 +853,9 @@ def run_pretrain(
                 )
                 params = jax.device_put(restored_tree["params"], replicated_sharding)
                 opt_state = jax.device_put(restored_tree["opt_state"], replicated_sharding)
-                print(f"[smoke] Verified Orbax checkpoint roundtrip at step={step}, loss={last_loss:.4f}")
+                print(f"[smoke] Verified Orbax checkpoint roundtrip at step={step}, loss={last_loss:.4f}", flush=True)
 
-            now = time.monotonic()
-            hit_plateau = (
-                mode == "full-20b"
-                and not saved_plateau_tag
-                and step >= plan.stable_until_steps
-            )
-            due_ckpt = (step % ckpt_every_steps == 0) or ((now - last_ckpt_time) >= ckpt_every_secs)
-            due_exit = (now - session_start) >= max_session_secs
-
-            if hit_plateau or due_ckpt or due_exit or step == plan.total_steps:
+            if hit_plateau or due_ckpt or due_exit or is_final:
                 tag = "ckpt-17B-plateau" if hit_plateau else None
                 if hit_plateau:
                     saved_plateau_tag = True
@@ -524,19 +864,23 @@ def run_pretrain(
                     step=step,
                     params=params,
                     opt_state=opt_state,
-                    loader_state=loader.state_dict() if loader is not None else {"step": step, "tokens_consumed": step * plan.tokens_per_step},
+                    loader_state=last_loader_state,
                     loss_val=last_loss,
                     remote_prefix=remote_prefix,
                     hf_repo=hf_repo,
                     hf_token=hf_token,
                     tag_name=tag,
+                    uploader=uploader,
+                    wait_for_upload=(due_exit or is_final),
                 )
                 last_ckpt_time = now
 
             if due_exit:
-                print(f"[exit] Clean session boundary reached at {pretrain_cfg['max_session_minutes']}m.")
+                print(f"[exit] Clean session boundary reached at {pretrain_cfg['max_session_minutes']}m.", flush=True)
                 break
     finally:
+        prefetcher.close()
+        uploader.close()
         if loader is not None:
             loader.close()
         for v_loader in val_loaders.values():
@@ -546,6 +890,6 @@ def run_pretrain(
         "mode": mode,
         "step": step,
         "last_loss": last_loss,
-        "tokens_consumed": loader.tokens_consumed if loader is not None else step * plan.tokens_per_step,
+        "tokens_consumed": last_loader_state.get("tokens_consumed", step * plan.tokens_per_step),
         "num_chips": num_chips,
     }
