@@ -643,6 +643,8 @@ def run_pretrain(
     def _get_compiled_for_seq(seq_len: int) -> tuple[HBMProfile, Any, Any]:
         if seq_len in compiled_cache:
             return compiled_cache[seq_len]
+        if seq_len == plan.stage2_seq_len:
+            compiled_cache.pop(plan.stage1_seq_len, None)
         batch_rows = global_batch_4096 * (2 if seq_len == 2048 else 1)
         if auto_tune_hbm and jax.default_backend() == "tpu":
             candidates = build_candidate_hbm_profiles(
@@ -667,9 +669,23 @@ def run_pretrain(
             hbm_bytes = estimate_compiled_hbm_bytes(compiled)
             return (compiled, eval_fn), hbm_bytes
 
-        chosen_prof, (compiled_step, eval_fn), hbm_bytes = select_hbm_profile(
-            candidates, _probe_compile, hbm_budget_bytes=hbm_budget_bytes
-        )
+        try:
+            chosen_prof, (compiled_step, eval_fn), hbm_bytes = select_hbm_profile(
+                candidates, _probe_compile, hbm_budget_bytes=hbm_budget_bytes
+            )
+        except Exception:
+            if splash_ok_by_seq.get(seq_len):
+                print(
+                    f"[attn] Full-step compile with SplashAttention failed for seq={seq_len}; "
+                    "retrying with Pure-XLA GQA kernel.",
+                    flush=True,
+                )
+                splash_ok_by_seq[seq_len] = False
+                chosen_prof, (compiled_step, eval_fn), hbm_bytes = select_hbm_profile(
+                    candidates, _probe_compile, hbm_budget_bytes=hbm_budget_bytes
+                )
+            else:
+                raise
         hbm_msg = f"{hbm_bytes / (1024**3):.2f} GiB/chip" if hbm_bytes is not None else "unknown HBM"
         print(
             f"[hbm-autotune] seq={seq_len} selected={chosen_prof.name} "
