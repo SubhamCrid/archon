@@ -95,6 +95,9 @@
   - **BFCL Zero-Shot Tool Calling (`BFCL_v3_live_simple.json`, unseen):** **`18/20 = 90%`** valid `<|tool_call|>` syntax and function-name match.
   - **Creator Identity (`100%`):** Correctly identified as **Archon** trained by **Subham Roy** across EN, HI (Devanagari), and Hinglish.
   - **Fluency & Script Check:** Zero garbled Devanagari (`has_clean_devanagari == True`); minor greedy-decoding repetition and shallow knowledge depth at 3B tokens (expected before 20B), plus note for Phase 4D+ to split `offline_web_sandbox.py` into disjoint train vs held-out eval templates and add `repetition_penalty` to eval decoding.
+- **Pre-Phase 4B TPU Speed & Compile Upgrade Implemented (`34/34` `pytest` passing):**
+  - Audited `pilot-3b` TPU log: `SplashAttention` skipped by Kaggle `libtpu` age check (was probed twice), `ce_remat=False` OOMed (`24–48 GiB`), and `fast_ga4_noremat` left `3.25–3.55 GiB/chip` HBM free (`10.8m + 17.9m` compile).
+  - Updated [transformer.py](src/archon/model/transformer.py) (precompute RoPE once, materialize mask inside `@jax.checkpoint`, `(G*Q)`-merged GQA matmul avoiding TPU `g=3` lane padding), [losses.py](src/archon/train/losses.py) (`optax.softmax_cross_entropy_with_integer_labels`), and [pretrain.py](src/archon/train/pretrain.py) (`remat_n=0`-first ladder up to `q_block=2048, ce=8192`, cached Splash probe, `/tmp/archon_jax_cache`, and Option B `--bench-profiles` support).
 
 ### Master Progress Tracker (Done / In Progress / Pending)
 

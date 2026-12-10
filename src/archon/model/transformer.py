@@ -87,17 +87,37 @@ def q_chunked_attention_np(
     return np.concatenate(chunks, axis=1)
 
 
-def _apply_rope(x: Any, positions: Any, head_dim: int, theta: float) -> Any:
-    """Apply NeoX-style rotary position embeddings to `(B, T, H, D)` tensors."""
+def _compute_rope_cos_sin(
+    positions: Any, head_dim: int, theta: float, dtype: Any
+) -> tuple[Any, Any]:
+    """Precompute NeoX-style RoPE `(cos, sin)` tables once per forward pass."""
     import jax.numpy as jnp
 
-    half_dim = head_dim // 2
     inv_freq = 1.0 / (
         theta ** (jnp.arange(0, head_dim, 2, dtype=jnp.float32) / float(head_dim))
     )
     freqs = positions[..., None].astype(jnp.float32) * inv_freq[None, None, :]
-    cos = jnp.cos(freqs)[:, :, None, :].astype(x.dtype)
-    sin = jnp.sin(freqs)[:, :, None, :].astype(x.dtype)
+    cos = jnp.cos(freqs)[:, :, None, :].astype(dtype)
+    sin = jnp.sin(freqs)[:, :, None, :].astype(dtype)
+    return cos, sin
+
+
+def _apply_rope(
+    x: Any,
+    positions: Any,
+    head_dim: int,
+    theta: float,
+    cos_sin: tuple[Any, Any] | None = None,
+) -> Any:
+    """Apply NeoX-style rotary position embeddings to `(B, T, H, D)` tensors."""
+    import jax.numpy as jnp
+
+    half_dim = head_dim // 2
+    cos, sin = (
+        cos_sin
+        if cos_sin is not None
+        else _compute_rope_cos_sin(positions, head_dim, theta, x.dtype)
+    )
 
     x1 = x[..., :half_dim]
     x2 = x[..., half_dim:]
@@ -131,35 +151,50 @@ def _q_chunked_attention_jax(
         k_pref = k[:, :q_end]
         v_pref = v[:, :q_end]
 
-        q_pos = jnp.arange(q_start, q_end, dtype=jnp.int32)[None, None, None, :, None]
-        kv_pos = jnp.arange(0, q_end, dtype=jnp.int32)[None, None, None, None, :]
-        q_seg = segment_ids[:, None, None, q_start:q_end, None]
-        kv_seg = segment_ids[:, None, None, None, :q_end]
-        allowed = (kv_pos <= q_pos) & (q_seg == kv_seg)
+        def _make_chunk_fn(qs: int, qe: int, ql: int) -> Any:
+            @jax.checkpoint
+            def _attend_chunk(qb: Any, kp: Any, vp: Any, seg_ids: Any) -> Any:
+                q_pos = jnp.arange(qs, qe, dtype=jnp.int32)[None, None, None, :, None]
+                kv_pos = jnp.arange(0, qe, dtype=jnp.int32)[None, None, None, None, :]
+                q_seg = seg_ids[:, None, None, qs:qe, None]
+                kv_seg = seg_ids[:, None, None, None, :qe]
+                mask = (kv_pos <= q_pos) & (q_seg == kv_seg)
 
-        @jax.checkpoint
-        def _attend_chunk(qb: Any, kp: Any, vp: Any, mask: Any) -> Any:
-            qb_g = qb.reshape(bsz, q_len, n_kv_heads, group_size, head_dim)
-            scores = (
-                jnp.einsum(
-                    "bqmgd,bkmd->bmgqk",
-                    qb_g,
-                    kp,
-                    preferred_element_type=jnp.float32,
+                qb_g = qb.reshape(bsz, ql, n_kv_heads, group_size, head_dim)
+                # Merge (group_size, q_len) so TPU MXU avoids padding tiny group_size=3.
+                qb_m = jnp.transpose(qb_g, (0, 2, 3, 1, 4)).reshape(
+                    bsz, n_kv_heads, group_size * ql, head_dim
                 )
-                * scale
-            )
-            scores = jnp.where(mask, scores, -1e9)
-            probs = jax.nn.softmax(scores, axis=-1).astype(qb.dtype)
-            out_g = jnp.einsum(
-                "bmgqk,bkmd->bqmgd",
-                probs,
-                vp,
-                preferred_element_type=jnp.float32,
-            ).astype(qb.dtype)
-            return out_g.reshape(bsz, q_len, n_heads, head_dim)
+                kp_m = jnp.transpose(kp, (0, 2, 1, 3))
+                vp_m = jnp.transpose(vp, (0, 2, 1, 3))
+                scores = (
+                    jnp.einsum(
+                        "bmqd,bmkd->bmqk",
+                        qb_m,
+                        kp_m,
+                        preferred_element_type=jnp.float32,
+                    )
+                    * scale
+                )
+                scores_g = scores.reshape(bsz, n_kv_heads, group_size, ql, qe)
+                scores_g = jnp.where(mask, scores_g, -1e9)
+                probs_m = (
+                    jax.nn.softmax(scores_g, axis=-1)
+                    .astype(qb.dtype)
+                    .reshape(bsz, n_kv_heads, group_size * ql, qe)
+                )
+                out_m = jnp.einsum(
+                    "bmqk,bmkd->bmqd",
+                    probs_m,
+                    vp_m,
+                    preferred_element_type=jnp.float32,
+                ).astype(qb.dtype)
+                out_g = out_m.reshape(bsz, n_kv_heads, group_size, ql, head_dim)
+                return jnp.transpose(out_g, (0, 3, 1, 2, 4)).reshape(bsz, ql, n_heads, head_dim)
 
-        out_chunks.append(_attend_chunk(q_blk, k_pref, v_pref, allowed))
+            return _attend_chunk
+
+        out_chunks.append(_make_chunk_fn(q_start, q_end, q_len)(q_blk, k_pref, v_pref, segment_ids))
 
     return out_chunks[0] if len(out_chunks) == 1 else jnp.concatenate(out_chunks, axis=1)
 
@@ -325,7 +360,13 @@ def build_archon_flax_module(
 
     class TransformerBlock(nn.Module):
         @nn.compact
-        def __call__(self, x: Any, positions: Any, segment_ids: Any) -> Any:
+        def __call__(
+            self,
+            x: Any,
+            positions: Any,
+            segment_ids: Any,
+            rope_cos_sin: tuple[Any, Any] | None = None,
+        ) -> Any:
             h = RMSNorm(name="attn_norm")(x)
             kv_dim = cfg.n_kv_heads * cfg.head_dim
             q = nn.Dense(
@@ -355,8 +396,8 @@ def build_archon_flax_module(
             k = k.reshape(bsz, seq_len, cfg.n_kv_heads, cfg.head_dim)
             v = v.reshape(bsz, seq_len, cfg.n_kv_heads, cfg.head_dim)
 
-            q = _apply_rope(q, positions, cfg.head_dim, cfg.rope_theta)
-            k = _apply_rope(k, positions, cfg.head_dim, cfg.rope_theta)
+            q = _apply_rope(q, positions, cfg.head_dim, cfg.rope_theta, cos_sin=rope_cos_sin)
+            k = _apply_rope(k, positions, cfg.head_dim, cfg.rope_theta, cos_sin=rope_cos_sin)
 
             attn_out = _splash_or_blockwise_attention(
                 q=q,
@@ -415,11 +456,16 @@ def build_archon_flax_module(
             )
             x = embed_table[token_ids].astype(compute_dtype)
             positions = compute_segment_positions_jax(segment_ids)
+            rope_cos_sin = _compute_rope_cos_sin(
+                positions, cfg.head_dim, cfg.rope_theta, compute_dtype
+            )
 
             for layer_idx in range(cfg.n_layers):
                 apply_remat = effective_remat_n > 0 and (layer_idx % effective_remat_n == 0)
                 cls = remat_block_cls if apply_remat else TransformerBlock
-                x = cls(name=f"block_{layer_idx}")(x, positions, segment_ids)
+                x = cls(name=f"block_{layer_idx}")(
+                    x, positions, segment_ids, rope_cos_sin=rope_cos_sin
+                )
 
             hidden = RMSNorm(name="final_norm")(x)
             return hidden, embed_table

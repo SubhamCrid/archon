@@ -69,11 +69,13 @@ def build_candidate_hbm_profiles(
     base_grad_accum: int,
     base_ce_chunk: int,
 ) -> list[HBMProfile]:
-    """Return ordered HBM/speed profiles from fastest to guaranteed baseline."""
+    """Return ordered HBM/speed profiles (`remat_n=0` first to prevent step slowdowns)."""
     raw = [
-        HBMProfile("fast_ga2_noremat", 2, 0, 4096, False, 1024),
-        HBMProfile("fast_ga4_noremat_noceremat", 4, 0, 4096, False, 1024),
+        HBMProfile("fast_ga2_noremat_q2k_ce8k", 2, 0, 8192, True, 2048),
+        HBMProfile("fast_ga4_noremat_q2k_ce8k", 4, 0, 8192, True, 2048),
+        HBMProfile("fast_ga4_noremat_q2k", 4, 0, 4096, True, 2048),
         HBMProfile("fast_ga4_noremat", 4, 0, 4096, True, 1024),
+        HBMProfile("bal_ga2_remat3_q2k_ce8k", 2, 3, 8192, True, 2048),
         HBMProfile("bal_ga2_remat2", 2, 2, 2048, True, 1024),
         HBMProfile("bal_ga4_remat2", 4, 2, 2048, True, 1024),
         HBMProfile("safe_baseline", base_grad_accum, 1, base_ce_chunk, True, 1024),
@@ -123,6 +125,55 @@ def select_hbm_profile(
     if last_exc is not None:
         raise RuntimeError("All candidate HBM profiles failed compilation") from last_exc
     raise RuntimeError("No candidate HBM profile fit within budget")
+
+
+def select_best_benchmarked_profile(
+    profiles: list[HBMProfile],
+    compile_probe_fn: Any,
+    bench_fn: Any,
+    hbm_budget_bytes: int,
+    max_bench_candidates: int = 2,
+) -> tuple[HBMProfile, Any, int | None]:
+    """Compile and time up to `max_bench_candidates` fitting profiles, returning the fastest."""
+    fitting: list[tuple[HBMProfile, Any, int | None, float]] = []
+    seen_ga: set[int] = set()
+    last_exc: Exception | None = None
+
+    for prof in profiles:
+        # When benchmarking, compare distinct grad_accum strategies (e.g. ga=4 noremat vs ga=2 remat).
+        if fitting and prof.grad_accum_steps in seen_ga and len(fitting) < max_bench_candidates:
+            continue
+        try:
+            compiled, hbm_bytes = compile_probe_fn(prof)
+            if hbm_bytes is not None and hbm_bytes > hbm_budget_bytes:
+                print(
+                    f"[hbm-bench] Skipping {prof.name}: {hbm_bytes / (1024**3):.2f} GiB > "
+                    f"{hbm_budget_bytes / (1024**3):.2f} GiB budget",
+                    flush=True,
+                )
+                continue
+            sec_per_step = float(bench_fn(prof, compiled))
+            hbm_msg = f"{hbm_bytes / (1024**3):.2f} GiB/chip" if hbm_bytes is not None else "unknown HBM"
+            print(
+                f"[hbm-bench] {prof.name}: {sec_per_step:.3f}s/step ({hbm_msg})",
+                flush=True,
+            )
+            fitting.append((prof, compiled, hbm_bytes, sec_per_step))
+            seen_ga.add(prof.grad_accum_steps)
+            if len(fitting) >= max(1, max_bench_candidates):
+                break
+        except Exception as exc:
+            last_exc = exc
+            print(f"[hbm-bench] Skipping {prof.name}: {exc}", flush=True)
+
+    if not fitting:
+        if last_exc is not None:
+            raise RuntimeError("All candidate HBM profiles failed compilation") from last_exc
+        raise RuntimeError("No candidate HBM profile fit within budget")
+
+    best_prof, best_compiled, best_hbm, best_sec = min(fitting, key=lambda item: item[3])
+    print(f"[hbm-bench] Winner: {best_prof.name} ({best_sec:.3f}s/step)", flush=True)
+    return best_prof, best_compiled, best_hbm
 
 
 class _AsyncHFUploader:
@@ -469,6 +520,7 @@ def run_pretrain(
     cache_dir: Path = Path("/tmp/archon_cache"),
     tokenizer_path: Path | None = None,
     eos_id: int | None = None,
+    bench_profiles: bool = False,
 ) -> dict[str, Any]:
     """Execute smoke test, 3B validation gate, or 20B WSD pretraining on TPU/CPU."""
     import jax
@@ -477,6 +529,13 @@ def run_pretrain(
     import orbax.checkpoint as ocp
     from jax.experimental import mesh_utils
     from jax.sharding import Mesh, NamedSharding, PartitionSpec
+
+    jax_cache_dir = Path("/tmp/archon_jax_cache")
+    jax_cache_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        jax.config.update("jax_compilation_cache_dir", str(jax_cache_dir))
+    except Exception:
+        pass
 
     raw_cfg = load_yaml_config(config_path)
     model_cfg: ModelConfig = load_model_config(config_path)
@@ -573,21 +632,29 @@ def run_pretrain(
     use_splash_cfg = str(pretrain_cfg.get("use_splash", "auto")).lower()
 
     splash_ok_by_seq: dict[int, bool] = {}
+    splash_env_supported: bool | None = None
     compiled_cache: dict[int, tuple[HBMProfile, Any, Any]] = {}
 
     def _build_step_and_eval(prof: HBMProfile, seq_len: int) -> tuple[Any, Any]:
+        nonlocal splash_env_supported
         if seq_len not in splash_ok_by_seq:
             if use_splash_cfg in ("true", "1", "yes"):
                 splash_ok_by_seq[seq_len] = True
             elif use_splash_cfg == "auto":
-                batch_rows = global_batch_4096 * (2 if seq_len == 2048 else 1)
-                probe_mb = batch_rows // (prof.grad_accum_steps * num_chips)
-                splash_ok_by_seq[seq_len] = probe_splash_attention(
-                    model_cfg,
-                    micro_batch_per_chip=probe_mb,
-                    seq_len=seq_len,
-                    dtype_name=dtype_name,
-                )
+                if splash_env_supported is False:
+                    splash_ok_by_seq[seq_len] = False
+                else:
+                    batch_rows = global_batch_4096 * (2 if seq_len == 2048 else 1)
+                    probe_mb = batch_rows // (prof.grad_accum_steps * num_chips)
+                    ok = probe_splash_attention(
+                        model_cfg,
+                        micro_batch_per_chip=probe_mb,
+                        seq_len=seq_len,
+                        dtype_name=dtype_name,
+                    )
+                    splash_ok_by_seq[seq_len] = ok
+                    if not ok:
+                        splash_env_supported = False
             else:
                 splash_ok_by_seq[seq_len] = False
 
@@ -682,10 +749,36 @@ def run_pretrain(
             hbm_bytes = estimate_compiled_hbm_bytes(compiled)
             return (compiled, eval_fn), hbm_bytes
 
+        def _bench_compiled(prof: HBMProfile, compiled_pair: tuple[Any, Any]) -> float:
+            compiled_fn, _ = compiled_pair
+            if prof.grad_accum_steps == 1:
+                b_shape = (batch_rows, seq_len)
+                b_shard = data_sharding
+            else:
+                b_shape = (prof.grad_accum_steps, batch_rows // prof.grad_accum_steps, seq_len)
+                b_shard = NamedSharding(mesh, PartitionSpec(None, "data", None))
+            dummy_tok = jax.device_put(np.ones(b_shape, dtype=np.uint16), b_shard)
+            p_tmp, o_tmp, l_tmp = compiled_fn(params, opt_state, dummy_tok)
+            jax.block_until_ready(l_tmp)
+            t0 = time.perf_counter()
+            for _ in range(2):
+                p_tmp, o_tmp, l_tmp = compiled_fn(p_tmp, o_tmp, dummy_tok)
+            jax.block_until_ready(l_tmp)
+            return (time.perf_counter() - t0) / 2.0
+
+        def _select(cands: list[HBMProfile]) -> tuple[HBMProfile, Any, int | None]:
+            if bench_profiles and len(cands) > 1:
+                return select_best_benchmarked_profile(
+                    cands,
+                    _probe_compile,
+                    _bench_compiled,
+                    hbm_budget_bytes=hbm_budget_bytes,
+                    max_bench_candidates=2,
+                )
+            return select_hbm_profile(cands, _probe_compile, hbm_budget_bytes=hbm_budget_bytes)
+
         try:
-            chosen_prof, (compiled_step, eval_fn), hbm_bytes = select_hbm_profile(
-                candidates, _probe_compile, hbm_budget_bytes=hbm_budget_bytes
-            )
+            chosen_prof, (compiled_step, eval_fn), hbm_bytes = _select(candidates)
         except Exception:
             if splash_ok_by_seq.get(seq_len):
                 print(
@@ -694,9 +787,7 @@ def run_pretrain(
                     flush=True,
                 )
                 splash_ok_by_seq[seq_len] = False
-                chosen_prof, (compiled_step, eval_fn), hbm_bytes = select_hbm_profile(
-                    candidates, _probe_compile, hbm_budget_bytes=hbm_budget_bytes
-                )
+                chosen_prof, (compiled_step, eval_fn), hbm_bytes = _select(candidates)
             else:
                 raise
         hbm_msg = f"{hbm_bytes / (1024**3):.2f} GiB/chip" if hbm_bytes is not None else "unknown HBM"

@@ -16,6 +16,7 @@ from archon.train.pretrain import (
     build_wsd_plan,
     compute_wsd_lr,
     estimate_compiled_hbm_bytes,
+    select_best_benchmarked_profile,
     select_hbm_profile,
 )
 from scripts.kaggle_bootstrap import build_pip_install_cmd
@@ -117,9 +118,29 @@ def test_blockwise_flash_attention_matches_full_attention() -> None:
     actual = q_chunked_attention_np(q, k, v, seg_ids, q_block_size=4)
     assert np.max(np.abs(actual - expected)) < 1e-5
 
-    for blk in (1, 3, 12):
+    for blk in (1, 3, 12, 24):
         blk_actual = q_chunked_attention_np(q, k, v, seg_ids, q_block_size=blk)
         assert np.max(np.abs(blk_actual - expected)) < 1e-5
+
+    # Verify (G*Q)-merged GQA matmul reshape matches full attention identically.
+    group_size = n_heads // n_kv_heads
+    q_m = np.transpose(q.reshape(bsz, seq_len, n_kv_heads, group_size, head_dim), (0, 2, 3, 1, 4)).reshape(
+        bsz, n_kv_heads, group_size * seq_len, head_dim
+    )
+    k_m = np.transpose(k, (0, 2, 1, 3))
+    v_m = np.transpose(v, (0, 2, 1, 3))
+    s_m = np.einsum("bmqd,bmkd->bmqk", q_m, k_m) * (head_dim**-0.5)
+    s_g = s_m.reshape(bsz, n_kv_heads, group_size, seq_len, seq_len)
+    mask = (causal & same_seg)[:, None, :, :, :]
+    s_g = np.where(mask.reshape(bsz, 1, 1, seq_len, seq_len), s_g, -1e9)
+    s_g = s_g - np.max(s_g, axis=-1, keepdims=True)
+    p_g = np.exp(s_g)
+    p_g = (p_g / np.sum(p_g, axis=-1, keepdims=True)).reshape(bsz, n_kv_heads, group_size * seq_len, seq_len)
+    out_m = np.einsum("bmqk,bmkd->bmqd", p_g, v_m)
+    out_merged = np.transpose(
+        out_m.reshape(bsz, n_kv_heads, group_size, seq_len, head_dim), (0, 3, 1, 2, 4)
+    ).reshape(bsz, seq_len, n_heads, head_dim)
+    assert np.max(np.abs(out_merged - expected)) < 1e-5
 
 
 def test_hbm_profile_selector_budget_and_oom_fallback() -> None:
@@ -129,23 +150,57 @@ def test_hbm_profile_selector_budget_and_oom_fallback() -> None:
         base_grad_accum=4,
         base_ce_chunk=1024,
     )
-    assert profiles_4096[0].name == "fast_ga2_noremat"
+    assert profiles_4096[0].name == "fast_ga2_noremat_q2k_ce8k"
     assert profiles_4096[-1].name == "safe_baseline"
     assert all(128 % (p.grad_accum_steps * 8) == 0 for p in profiles_4096)
+    assert all(p.ce_remat is True for p in profiles_4096)
+
+    # All remat_every_n=0 profiles must precede any remat_every_n>0 fallback.
+    noremat_indices = [i for i, p in enumerate(profiles_4096) if p.remat_every_n == 0]
+    remat_indices = [i for i, p in enumerate(profiles_4096) if p.remat_every_n > 0]
+    assert max(noremat_indices) < min(remat_indices)
+
+    # Verify SFT batch_rows=64 compatibility.
+    profiles_sft = build_candidate_hbm_profiles(batch_rows=64, num_chips=8, base_grad_accum=2, base_ce_chunk=2048)
+    assert all(64 % (p.grad_accum_steps * 8) == 0 for p in profiles_sft)
 
     budget_bytes = int(14.5 * (1024**3))
 
     def _fake_probe(prof: HBMProfile) -> tuple[str, int]:
-        if prof.name == "fast_ga2_noremat":
+        if prof.name == "fast_ga2_noremat_q2k_ce8k":
             raise RuntimeError("RESOURCE_EXHAUSTED: Out of memory")
-        if prof.name == "fast_ga4_noremat_noceremat":
+        if prof.name == "fast_ga4_noremat_q2k_ce8k":
             return ("compiled_over", int(15.2 * (1024**3)))
         return (f"compiled_{prof.name}", int(11.8 * (1024**3)))
 
     chosen, compiled, hbm_bytes = select_hbm_profile(profiles_4096, _fake_probe, budget_bytes)
-    assert chosen.name == "fast_ga4_noremat"
-    assert compiled == "compiled_fast_ga4_noremat"
+    assert chosen.name == "fast_ga4_noremat_q2k"
+    assert compiled == "compiled_fast_ga4_noremat_q2k"
     assert hbm_bytes == int(11.8 * (1024**3))
+
+
+def test_select_best_benchmarked_profile_picks_fastest_distinct_ga() -> None:
+    profiles = build_candidate_hbm_profiles(batch_rows=128, num_chips=8, base_grad_accum=4, base_ce_chunk=1024)
+    budget_bytes = int(14.5 * (1024**3))
+
+    def _fake_probe(prof: HBMProfile) -> tuple[str, int]:
+        if prof.name == "fast_ga2_noremat_q2k_ce8k":
+            raise RuntimeError("OOM")
+        return (f"compiled_{prof.name}", int(12.0 * (1024**3)))
+
+    timings = {
+        "fast_ga4_noremat_q2k_ce8k": 3.05,
+        "bal_ga2_remat3_q2k_ce8k": 2.75,
+    }
+    chosen, compiled, _ = select_best_benchmarked_profile(
+        profiles,
+        _fake_probe,
+        lambda prof, _c: timings[prof.name],
+        budget_bytes,
+        max_bench_candidates=2,
+    )
+    assert chosen.name == "bal_ga2_remat3_q2k_ce8k"
+    assert compiled == "compiled_bal_ga2_remat3_q2k_ce8k"
 
 
 def test_estimate_compiled_hbm_bytes_handles_none_and_alias() -> None:

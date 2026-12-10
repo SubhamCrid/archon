@@ -61,6 +61,7 @@ def chunked_cross_entropy_loss(
     """
     import jax
     import jax.numpy as jnp
+    import optax
 
     if chunk_size <= 0:
         raise ValueError("chunk_size must be positive")
@@ -97,9 +98,10 @@ def chunked_cross_entropy_loss(
             dimension_numbers=(((1,), (0,)), ((), ())),
             preferred_element_type=jnp.float32,
         )
-        logsumexp = jax.scipy.special.logsumexp(logits, axis=-1)
-        target_logits = jnp.take_along_axis(logits, t_c[:, None], axis=-1)[:, 0]
-        nll = (logsumexp - target_logits) * m_c
+        per_tok_nll = optax.softmax_cross_entropy_with_integer_labels(
+            logits, t_c.astype(jnp.int32)
+        )
+        nll = per_tok_nll * m_c
         return carry + jnp.sum(nll), None
 
     _chunk_nll = jax.checkpoint(_chunk_nll_body) if use_remat else _chunk_nll_body

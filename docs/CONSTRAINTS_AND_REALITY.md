@@ -23,9 +23,9 @@ Every hard constraint below was verified against hardware specs, Hugging Face sc
   - **CRITICAL `pip` Rule:** **NEVER run `pip install jax[tpu]` on Kaggle TPU VMs.** Upgrading `jax` breaks Kaggle's preinstalled `libtpu` binding. Install only compatible pure-Python/Flax/Optax packages around preinstalled `jax`.
 - **`GPU T4 x2` (Synthetic SFT Gen, Verifiable GRPO, Eval):**
   - **2 × 16 GB VRAM = 32 GB total** (~130 TFLOPs FP16 total). Turing (`sm_75`): **NO native BF16 tensor cores, NO FlashAttention-2**. Always run PyTorch/vLLM/TRL on T4 in **`FP16`**, never `BF16`.
-  - **~30 hours/week** quota, **12 hours max** per session.
+  - **Observed account quota: `6.0 hours/week` (`21,600s`, resets Saturday `00:00 UTC` / `05:30 IST`)**, **12 hours max** per session, ~2 concurrent GPU sessions max. *(Never spend GPU quota benchmarking TPU JAX profiles — CUDA `T4` cannot measure `TPU v5e-8` BF16 MXU speed or HBM.)*
 - **Kaggle CPU (Tokenizer & M0 Sharding):**
-  - **0 GPU/TPU quota cost**, 12h max session.
+  - **0 GPU/TPU quota cost**, 12h max session, up to ~5 concurrent batch CPU sessions.
 - **CLI Secret Attachment Rule:**
   - `kaggle kernels push` cannot bind secrets to a brand-new notebook slug (and Kaggle CLI pushes can drop UI secret toggles). Push with `--no-run` (or after pushing), open the kernel in the Kaggle UI (**Add-ons → Secrets**), toggle `HF_TOKEN` (and `GITHUB_TOKEN`) ON, and click **Save & Run All**.
 
@@ -35,10 +35,10 @@ Every hard constraint below was verified against hardware specs, Hugging Face sc
 - **Why Naive Batching OOMs Immediately:**
   - At `global_batch_size=128` (`16` seqs/chip × `4096` = `65,536` tokens/chip), a `float32` logits tensor (`65,536 × 49,152 × 4 bytes`) is **12.0 GiB per chip** (plus softmax/grad copy = ~24 GiB > 16 GiB HBM), and naive attention scores (`16 × 12 × 4096 × 4096 × 4`) are **12.0 GiB per layer**.
   - **Mandatory Solutions:**
-    1. **Auto-Probed `SplashAttention` + Pure-XLA GQA-Native BF16-MXU Fallback:** Probes Pallas `SplashAttention` at startup (`use_splash: "auto"`), falling back cleanly on Kaggle's `libtpu` mismatch to GQA-native grouped Q-chunked attention (`q_block=1024`, `@jax.checkpoint`, `bfloat16` MXU inputs with `float32` accumulation, zero 3× KV copy).
-    2. **Compile-Time HBM Auto-Selector (`<= 14.5 GiB/chip`):** Tests `(grad_accum, remat_every_n, ce_chunk, ce_remat)` profiles via `compiled.memory_analysis()` before step 1, disabling unnecessary block `remat` when HBM fits.
+    1. **Auto-Probed `SplashAttention` + Pure-XLA `(G*Q)`-Merged GQA BF16-MXU Kernel:** Probes Pallas `SplashAttention` once at startup (`use_splash: "auto"`), caching `libtpu` version-gate failures across `seq_len` transitions so `seq=4096` skips duplicate probes. Pure-XLA GQA merges `(group_size, q_len)` to avoid TPU `g=3` lane padding, precomputes RoPE `(cos, sin)` once per forward pass, and materializes causal/segment masks inside `@jax.checkpoint` (`q_block=1024..2048`, `bfloat16` MXU inputs with `float32` accumulation, zero 3× KV copy).
+    2. **Compile-Time HBM Auto-Selector (`<= 14.5 GiB/chip`) + Optional `--bench-profiles`:** Prioritizes all `remat_every_n=0` profiles (`fast_ga2_noremat_q2k_ce8k` → `fast_ga4_noremat_q2k_ce8k` → `fast_ga4_noremat_q2k` → `fast_ga4_noremat`) strictly ahead of any `remat_n > 0` fallback so step speed cannot regress, with optional `--bench-profiles` to time top 2 fitting `grad_accum` strategies. Uses `/tmp/archon_jax_cache` for persistent XLA caching.
     3. **Microbatch gradient accumulation:** `micro_batch_size_per_chip = 4` × `grad_accum_steps = 4` at `4096` (auto-scaled to `8 × 2` when HBM permits).
-    4. **BF16-MXU Chunked Cross-Entropy (`chunk_size=1024..4096`):** Accumulates logits directly in `float32` via `lax.dot_general(preferred_element_type=float32)`, cutting peak logits HBM < 0.8 GiB/chip.
+    4. **Fused BF16-MXU Chunked Cross-Entropy (`chunk_size=4096..8192`, `ce_remat=True`):** Accumulates `float32` logits via `lax.dot_general(preferred_element_type=float32)` and `optax.softmax_cross_entropy_with_integer_labels`, cutting peak logits HBM < 1.6 GiB/chip.
 - **Disk & Shard Streaming Math:**
   - `20B` `uint16` tokens = **~40 GB** (`30B` = ~60 GB); Kaggle `/kaggle/working/` limit is **~20 GB**.
   - **M0 Rule:** Upload every ~200 MB (`100M`-token) `.npy` shard to private HF Hub immediately on flush, update `state.json`, and **delete the local `.npy`** so `/kaggle/working/` stays < 2 GB.
