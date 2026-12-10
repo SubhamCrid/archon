@@ -347,6 +347,44 @@ def prepare_bucket(
     return train_manifest_path, val_manifest_path
 
 
+def resolve_bucket_targets(
+    bucket_arg: str,
+    mix: dict[str, float],
+    default_pilot_tokens: int,
+    default_target_tokens: int,
+    pilot_3b: bool = False,
+    target_tokens: int | None = None,
+    max_tokens: int | None = None,
+) -> list[tuple[str, int]]:
+    """Resolve `--bucket` (`all`, single name, or comma-separated names) to `(bucket, tokens)`."""
+    total_budget = int(
+        target_tokens
+        if target_tokens is not None
+        else (default_pilot_tokens if pilot_3b else default_target_tokens)
+    )
+    if bucket_arg.strip().lower() == "all":
+        return [(name, max(1, int(round(total_budget * weight)))) for name, weight in mix.items()]
+
+    requested = [part.strip() for part in bucket_arg.split(",") if part.strip()]
+    if not requested:
+        raise ValueError("--bucket must name at least one bucket or 'all'")
+    unknown = [b for b in requested if b not in mix]
+    if unknown:
+        raise ValueError(f"Unknown bucket(s): {unknown}. Valid choices: {sorted(mix)}")
+    if len(set(requested)) != len(requested):
+        raise ValueError(f"Duplicate bucket in --bucket: {requested}")
+    if max_tokens is not None and len(requested) != 1:
+        raise ValueError("--max-tokens can only be used with a single bucket")
+
+    return [
+        (
+            name,
+            int(max_tokens) if max_tokens is not None else max(1, int(round(total_budget * mix[name]))),
+        )
+        for name in requested
+    ]
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Prepare uint16 shards for Archon data buckets.")
     parser.add_argument("--config", type=Path, default=Path("configs/archon_150m.yaml"))
@@ -355,7 +393,7 @@ def main() -> None:
         "--bucket",
         type=str,
         required=True,
-        choices=[*sorted(BUCKET_SOURCES), "all"],
+        help="Single bucket name, comma-separated bucket list, or 'all'.",
     )
     parser.add_argument("--output-dir", type=Path, default=Path("artifacts/shards"))
     parser.add_argument("--max-tokens", type=int, default=None, help="Override token cap for a single bucket.")
@@ -423,24 +461,15 @@ def main() -> None:
         if args.hf_repo:
             upload_tokenizer_to_hf(tok_dir, hf_repo=args.hf_repo, hf_token=args.hf_token)
 
-    if args.bucket == "all":
-        total_budget = int(
-            args.target_tokens
-            if args.target_tokens is not None
-            else (pretrain_cfg["pilot_tokens"] if args.pilot_3b else pretrain_cfg["target_tokens"])
-        )
-        buckets = [(name, max(1, int(round(total_budget * weight)))) for name, weight in mix.items()]
-    else:
-        default_single = int(
-            args.max_tokens
-            if args.max_tokens is not None
-            else (
-                round(pretrain_cfg["pilot_tokens"] * mix[args.bucket])
-                if args.pilot_3b
-                else 1_000_000_000
-            )
-        )
-        buckets = [(args.bucket, default_single)]
+    buckets = resolve_bucket_targets(
+        bucket_arg=args.bucket,
+        mix=mix,
+        default_pilot_tokens=int(pretrain_cfg["pilot_tokens"]),
+        default_target_tokens=int(pretrain_cfg["target_tokens"]),
+        pilot_3b=bool(args.pilot_3b),
+        target_tokens=args.target_tokens,
+        max_tokens=args.max_tokens,
+    )
 
     deadline = (
         time.monotonic() + float(args.max_session_minutes) * 60.0
@@ -504,13 +533,18 @@ def main() -> None:
         "total_target_tokens": sum(r["target_tokens"] for r in summary_rows),
         "buckets": summary_rows,
     }
-    summary_path = args.output_dir / "m0_summary.json"
+    summary_name = (
+        "m0_summary.json"
+        if args.bucket.strip().lower() == "all"
+        else f"m0_summary_{'_'.join(b for b, _ in buckets)}.json"
+    )
+    summary_path = args.output_dir / summary_name
     summary_path.parent.mkdir(parents=True, exist_ok=True)
     summary_path.write_text(json.dumps(summary_payload, indent=2), encoding="utf-8")
     if args.hf_repo:
         _upload_file_to_hf(
             summary_path,
-            "shards/m0_summary.json",
+            f"shards/{summary_name}",
             args.hf_repo,
             args.hf_token,
         )

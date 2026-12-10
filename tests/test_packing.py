@@ -223,3 +223,49 @@ def test_m0_stream_retries_transient_error_and_marks_exhausted(tmp_path: Path, m
     assert out == [[3], [4], [5]]
     assert state["source_exhausted"] is True
     assert state["seen_docs"] == 3
+
+
+def test_resolve_bucket_targets_and_exclusive_worker_partition() -> None:
+    import scripts.kaggle_m0_prepare as m0
+
+    cfg = load_yaml_config(Path("F:/projects/AI/archon/configs/archon_150m.yaml"))
+    mix = {k: float(v) for k, v in cfg["pretrain"]["mix"].items()}
+
+    all_targets = dict(
+        m0.resolve_bucket_targets(
+            bucket_arg="all",
+            mix=mix,
+            default_pilot_tokens=3_000_000_000,
+            default_target_tokens=20_000_000_000,
+        )
+    )
+    assert sum(all_targets.values()) == 20_000_000_000
+
+    worker_groups = [
+        "en_fineweb_edu,hinglish",
+        "hi_sangraha",
+        "en_cosmopedia,code_json",
+        "hi_fineweb2,code_python_edu",
+    ]
+    seen_buckets: list[str] = []
+    for grp in worker_groups:
+        resolved = m0.resolve_bucket_targets(
+            bucket_arg=grp,
+            mix=mix,
+            default_pilot_tokens=3_000_000_000,
+            default_target_tokens=20_000_000_000,
+            target_tokens=20_000_000_000,
+        )
+        for name, toks in resolved:
+            assert toks == all_targets[name]
+            seen_buckets.append(name)
+
+    # Strictly disjoint & exhaustive across all 7 buckets.
+    assert len(seen_buckets) == len(set(seen_buckets)) == len(mix)
+    assert set(seen_buckets) == set(mix.keys())
+
+    with pytest.raises(ValueError, match="Unknown bucket"):
+        m0.resolve_bucket_targets("no_such_bucket", mix, 3_000_000_000, 20_000_000_000)
+
+    with pytest.raises(ValueError, match="Duplicate bucket"):
+        m0.resolve_bucket_targets("hi_sangraha,hi_sangraha", mix, 3_000_000_000, 20_000_000_000)
