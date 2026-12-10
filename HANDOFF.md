@@ -75,7 +75,7 @@
 - `pyproject.toml` updated (removed `jax[tpu]` overwrite hazard on Kaggle TPU).
 - `configs/archon_150m.yaml` and `src/archon/config.py` aligned to `20B WSD`, `6%` Hinglish, `2048 -> 4096` curriculum, `micro_batch=4/chip × 4 accum`, and `creator: "Subham Roy"`.
 - `src/archon/protocol.py` fixed (`Subham Roy` identity, `<|bos|>`, Jinja `<|tool_response|>` parity).
-- **Phase 1 & M1 Code Implemented (`21/21` local `pytest` passing):**
+- **Phase 1 & M1 Code + Throughput Upgrade Implemented (`24/24` local `pytest` passing):**
   - `src/archon/tokenizer/train_tokenizer.py` (`[\p{L}\p{M}]+` + `\p{N}{1,3}` + `ByteLevel(use_regex=False)`, ~450 MB UTF-8 byte-balanced corpus) & `check_fertility.py` (`--strict` M0 gate + matra integrity check).
   - `src/archon/data/pack_shards.py` (`BUCKET_SOURCES` verified schemas, `bos_id` + `eos_id` packing, `on_shard_flushed` callback, fail-on-zero-docs) & `scripts/kaggle_m0_prepare.py` (shard-by-shard HF upload/delete, `state.json` resume, `--pilot-3b`).
   - `scripts/kaggle_bootstrap.py` (pins Kaggle preinstalled `jax`/`libtpu`) & `kaggle/m0_prepare` + `kaggle/pretrain_tpu` metadata (`subhamcrid`, `SubhamCrid/archon-artifacts`).
@@ -83,8 +83,20 @@
 - **Phase 0 (Accounts & CLI):** Private HF repo `SubhamCrid/archon-artifacts` created, gated datasets (`bigcode/starcoderdata`, `Salesforce/xlam-function-calling-60k`) accepted, `HF_TOKEN` attached in Kaggle UI Secrets, and Kaggle CLI (`>= 1.8.0`) authenticated via `~/.kaggle/access_token` (`subhamcrid`).
 - **Phase 2 (`M0`) PASSED:** `subhamcrid/archon-m0-prepare` (`Version #5`) completed in ~3h53m; trained 440.5 MiB balanced `49,152` tokenizer + uploaded 3B pilot shards across all 7 buckets (`train` + `val`) to `SubhamCrid/archon-artifacts`.
 - **Phase 3A (`M1` Smoke) PASSED:** `subhamcrid/archon-pretrain-tpu` (`--mode smoke`) completed cleanly on `TPU v5e-8` (`JAX 0.11.0`, `8` chips, zero HBM OOM, loss `10.9647 -> 7.9185`, Orbax step-5 checkpoint roundtrip verified).
+- **Throughput & Async Pipeline Upgrade (`245d042`) Pushed & Verified Live:** Resumed `pilot-3b` cleanly from HF checkpoint (`98k -> 159,515 tok/s`, `3.29s/step` at `seq=2048` with zero shard-download stalls).
 
-### Live Status & Pending Queue (Follow [docs/START_TO_END_PLAYBOOK.md](docs/START_TO_END_PLAYBOOK.md))
-1. **In Progress (`Phase 3B` Pretrain):** `subhamcrid/archon-pretrain-tpu` (`pilot-3b`) throughput upgrade ready for re-queue from saved HF checkpoint (`checkpoints/pilot-3b/`) to finish `3B` tokens and log real measured `tokens/sec` + `[hbm-autotune]` profile at `seq=4096`.
-2. **Remaining `3B` Gate (`Phase 3B` SFT + Eval):** Implement & run Quick Pilot SFT (`TPU v5e-8`) + `eval_bilingual.py` (`T4 x2` FP16) against `pilot-3b` checkpoint, and verify **3B Gate Pass Criteria** before scaling to 20B.
-3. **Phase 4–5 (`20B` WSD + `M5`–`M6`):** Expand M0 shards to `20B` → run `20B` WSD pretraining (`ckpt-17B-plateau` saved) → `synth_t4.py` (`Qwen3-4B` FP16) + `offline_web_sandbox.py` + Masked SFT (`TPU v5e-8`) → RFT + DPO (`TPU v5e-8`) → `eval_bilingual.py` → `to_hf.py` → `grpo_t4.py` (`T4 x2` FP16) → GGUF + `src/archon/runtime/web_agent.py`.
+### Master Progress Tracker (Done / In Progress / Pending)
+
+- [x] **Phase 0:** GitHub backup (`main`), private HF repo `SubhamCrid/archon-artifacts`, gated licenses, Kaggle secrets + CLI.
+- [x] **Phase 1 & M1:** Core config, protocol (`Subham Roy`), tokenizer, shard packer, transformer, chunked CE, stream loader, pretrain loop (`24/24` `pytest`).
+- [x] **Phase 2 (`M0`):** `49,152` balanced tokenizer + `3B` pilot `uint16` shards (`train` + `val` across 7 buckets) on HF Hub.
+- [x] **Phase 3A (`M1` Smoke):** TPU v5e-8 10-step smoke + Orbax save/restore roundtrip passed.
+- [/] **Phase 3B (Step 1 — Pretrain `3B` Pilot):** `subhamcrid/archon-pretrain-tpu` (`pilot-3b`) **RUNNING** on `TPU v5e-8` (`step 3,930 / 5,723`, `2.06B` tokens, loss `2.8446`, `3.29s/step` / `159,515 tok/s` at `seq=2048`). Next check: inspect `[attn]`, `[hbm-autotune]`, `seq=4096` speed, and 4-domain `[eval]` logs upon completion.
+- [ ] **Phase 3B (Step 2 — Quick Pilot SFT + Eval):** Implement & run Pilot SFT (`~25k` curated dialogues on `TPU v5e-8`) + `eval_bilingual.py` (`T4 x2` FP16) and verify **3B Gate Pass Criteria**.
+- [ ] **Phase 4A (Expand M0 `3B -> 20B`):** Run `archon-m0-prepare` on Kaggle CPU (`0` GPU/TPU quota) up to `20B` tokens (~40 GB on HF Hub).
+- [ ] **Phase 4B (`20B` WSD Pretrain):** Run `20B` WSD on `TPU v5e-8` (`0B->16B @ 2048`, `16B->17B @ 4096` saving `ckpt-17B-plateau`, `17B->20B` decay; exact multi-session schedule based on measured `tokens/sec`).
+- [ ] **Phase 4C (Synthetic Bilingual Bridge):** Implement & run `synth_t4.py` (`Qwen3-4B` FP16 on `T4 x2`) for ~25k–35k cross-lingual + abstention + **Subham Roy** identity dialogues.
+- [ ] **Phase 4D (Full Masked SFT):** Implement & run full SFT (`220k–280k` dialogues on `TPU v5e-8`, assistant-only loss) + `eval_bilingual.py` baseline.
+- [ ] **Phase 4E (Offline Sandbox RFT + DPO):** Implement `offline_web_sandbox.py` + `T4 x2` rollouts + static-shape `TPU v5e-8` DPO (`beta=0.1`) + verify eval lift.
+- [ ] **Phase 4F (HF Export + Verifiable GRPO):** Implement `to_hf.py` (`max_abs_diff < 1e-3`) + `grpo_t4.py` (`TRL` `FP16` on `T4 x2`) + final eval lift check.
+- [ ] **Phase 5 (GGUF + Local Runtime):** Export `F16` -> `Q8_0` / `Q4_K_M` GGUF and run `src/archon/runtime/web_agent.py` locally with GBNF + `trafilatura`.

@@ -14,6 +14,7 @@ When working in this repository (`SubhamCrid/archon`):
    - Model creator identity is **Subham Roy** (`src/archon/protocol.py` + `configs/archon_150m.yaml`).
    - Run `python -m pytest -v` and commit + push to `origin main` after verified changes.
 
-3. **Clean Chat Transitions (Mandatory):**
+3. **Clean Chat Transitions & Progress Tracking (Mandatory):**
+   - Always keep clear, visible tracking of **what is done**, **what is in progress**, and **what is pending** against the master plan ([HANDOFF.md](HANDOFF.md) + [docs/START_TO_END_PLAYBOOK.md](docs/START_TO_END_PLAYBOOK.md)) so zero context is ever lost.
    - Proactively inform the user whenever a major phase, background run, or step boundary finishes and starting a **fresh new chat** is ideal (keeping context fast, focused, and accurate).
-   - Before suggesting a new chat, ensure [HANDOFF.md](HANDOFF.md) is synced with the exact current status and next action, and give the user a short ready-to-paste starter prompt for the next chat (also mention `/compact` as an alternative if they prefer staying in the current thread).
+   - Before suggesting a new chat, ensure [HANDOFF.md](HANDOFF.md) is synced with the exact current status, live numbers, and ordered pending queue, and give the user a short ready-to-paste starter prompt (also mention `/compact` as an alternative if they prefer staying in the current thread).
