@@ -385,7 +385,8 @@ def pack_stream_to_shards(
     total_packed_tokens = sum(int(m["num_tokens"]) for m in train_writer.manifest) + sum(
         int(m["num_tokens"]) for m in val_writer.manifest
     )
-    if fail_on_empty and (doc_count == 0 or total_packed_tokens == 0):
+    has_prior_shards = bool(train_initial_manifest) or bool(val_initial_manifest)
+    if fail_on_empty and (total_packed_tokens == 0 or (doc_count == 0 and not has_prior_shards)):
         raise RuntimeError(
             f"Zero documents/tokens packed for {prefix!r} (docs={doc_count}, tokens={total_packed_tokens})."
         )

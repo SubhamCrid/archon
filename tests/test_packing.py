@@ -149,3 +149,77 @@ def test_code_json_gated_fallback() -> None:
 
     texts = list(iter_bucket_texts("code_json", load_dataset_fn=_fake_load))
     assert texts == ['{"ok": true}']
+
+
+def test_pack_stream_resume_with_prior_shards_allows_zero_new_docs(tmp_path: Path) -> None:
+    prior = [{"file": "demo_train_00000.npy", "num_rows": 2, "seq_len": 8, "num_tokens": 16, "size_bytes": 32}]
+    prior_val = [{"file": "demo_val_00000.npy", "num_rows": 1, "seq_len": 8, "num_tokens": 8, "size_bytes": 16}]
+    train_m, val_m = pack_stream_to_shards(
+        token_docs=iter([]),
+        output_dir=tmp_path,
+        prefix="demo",
+        eos_id=2,
+        bos_id=1,
+        seq_len=8,
+        train_start_shard_idx=1,
+        val_start_shard_idx=1,
+        train_initial_manifest=prior,
+        val_initial_manifest=prior_val,
+        fail_on_empty=True,
+    )
+    assert json.loads(train_m.read_text(encoding="utf-8"))["total_tokens"] == 16
+    assert json.loads(val_m.read_text(encoding="utf-8"))["total_tokens"] == 8
+
+
+def test_m0_stream_retries_transient_error_and_marks_exhausted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+    import types
+
+    import scripts.kaggle_m0_prepare as m0
+
+    vocab = {"hello": 3, "world": 4, "archon": 5}
+
+    class _FakeEncoded:
+        def __init__(self, ids: list[int]) -> None:
+            self.ids = ids
+
+    class _FakeTokenizer:
+        @classmethod
+        def from_file(cls, path: str) -> "_FakeTokenizer":
+            return cls()
+
+        def encode(self, text: str, add_special_tokens: bool = False) -> _FakeEncoded:
+            return _FakeEncoded([vocab[w] for w in text.split()])
+
+    fake_mod = types.ModuleType("tokenizers")
+    fake_mod.Tokenizer = _FakeTokenizer  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "tokenizers", fake_mod)
+
+    tok_path = tmp_path / "tokenizer.json"
+    tok_path.write_text("{}", encoding="utf-8")
+
+    calls = {"n": 0}
+
+    def _flaky_iter_bucket_texts(**kwargs: object):
+        calls["n"] += 1
+        yield "hello"
+        if calls["n"] == 1:
+            raise ConnectionError("transient reset")
+        yield "world"
+        yield "archon"
+
+    monkeypatch.setattr(m0, "iter_bucket_texts", _flaky_iter_bucket_texts)
+    state: dict[str, object] = {}
+    out = list(
+        m0.iter_bucket_tokens(
+            bucket="en_fineweb_edu",
+            tokenizer_path=tok_path,
+            max_tokens=100,
+            progress_state=state,
+            retry_backoff_seconds=0.0,
+        )
+    )
+    assert calls["n"] == 2
+    assert out == [[3], [4], [5]]
+    assert state["source_exhausted"] is True
+    assert state["seen_docs"] == 3

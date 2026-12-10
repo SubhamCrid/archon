@@ -98,8 +98,8 @@ def load_kaggle_secret(name: str) -> str | None:
         if val:
             os.environ[name] = val
             return val
-    except Exception:
-        pass
+    except Exception as exc:
+        print(f"[warn] Kaggle secret {name} unavailable ({type(exc).__name__}: {exc})", flush=True)
     return None
 
 

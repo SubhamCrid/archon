@@ -42,36 +42,78 @@ def iter_bucket_tokens(
     use_json_fallback: bool = False,
     progress_state: dict[str, Any] | None = None,
     deadline_monotonic: float | None = None,
+    max_stream_retries: int = 6,
+    retry_backoff_seconds: float = 5.0,
 ) -> Iterator[list[int]]:
     """Stream raw text for a bucket and yield token ID lists up to `max_tokens`."""
     from tokenizers import Tokenizer
 
     tok = Tokenizer.from_file(str(tokenizer_path))
-    texts = iter_bucket_texts(
-        bucket=bucket,
-        hf_token=hf_token,
-        use_json_fallback=use_json_fallback,
-    )
-
     seen_tokens = int(initial_tokens)
-    for doc_idx, text in enumerate(texts):
-        if doc_idx < skip_docs:
+    next_doc_idx = int(skip_docs)
+    attempt = 0
+
+    while seen_tokens < max_tokens:
+        texts = iter_bucket_texts(
+            bucket=bucket,
+            hf_token=hf_token,
+            use_json_fallback=use_json_fallback,
+        )
+        reached_end = True
+        try:
+            for doc_idx, text in enumerate(texts):
+                if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+                    if progress_state is not None:
+                        progress_state["timed_out"] = True
+                    print(
+                        f"[m0-exit] Reached session time limit while streaming {bucket}; flushing safely.",
+                        flush=True,
+                    )
+                    reached_end = False
+                    break
+                if doc_idx < next_doc_idx:
+                    continue
+                next_doc_idx = doc_idx + 1
+                ids = tok.encode(text, add_special_tokens=False).ids
+                if not ids:
+                    if progress_state is not None:
+                        progress_state["seen_docs"] = next_doc_idx
+                    continue
+                if progress_state is not None:
+                    progress_state["seen_docs"] = next_doc_idx
+                    progress_state["seen_tokens"] = seen_tokens + len(ids) + 2
+                yield ids
+                seen_tokens += len(ids) + 2  # +1 bos_id, +1 eos_id
+                attempt = 0
+                if seen_tokens >= max_tokens:
+                    reached_end = False
+                    break
+        except (ValueError, TypeError, KeyError, RuntimeError, PermissionError):
+            raise
+        except Exception as exc:
+            attempt += 1
+            if attempt > max_stream_retries:
+                raise RuntimeError(
+                    f"Stream failed for bucket {bucket!r} after {max_stream_retries} retries at doc {next_doc_idx}: {exc}"
+                ) from exc
+            wait_s = min(60.0, retry_backoff_seconds * (2 ** (attempt - 1)))
+            print(
+                f"[m0-retry] Stream interrupted for {bucket} at doc {next_doc_idx} "
+                f"({type(exc).__name__}: {exc}); retrying in {wait_s:.1f}s ({attempt}/{max_stream_retries})...",
+                flush=True,
+            )
+            time.sleep(wait_s)
             continue
-        if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+
+        if reached_end:
             if progress_state is not None:
-                progress_state["timed_out"] = True
-            print(f"[m0-exit] Reached session time limit while streaming {bucket}; flushing safely.", flush=True)
-            break
-        ids = tok.encode(text, add_special_tokens=False).ids
-        if not ids:
-            continue
-        if progress_state is not None:
-            progress_state["seen_docs"] = doc_idx + 1
-            progress_state["seen_tokens"] = seen_tokens + len(ids) + 2
-        yield ids
-        seen_tokens += len(ids) + 2  # +1 bos_id, +1 eos_id
-        if seen_tokens >= max_tokens:
-            break
+                progress_state["source_exhausted"] = True
+            print(
+                f"[m0-warn] Source stream for {bucket} exhausted at {seen_tokens:,} tokens "
+                f"(target={max_tokens:,}).",
+                flush=True,
+            )
+        break
 
 
 def _upload_file_to_hf(
@@ -79,17 +121,32 @@ def _upload_file_to_hf(
     path_in_repo: str,
     hf_repo: str,
     hf_token: str | None,
+    max_retries: int = 5,
+    retry_backoff_seconds: float = 2.0,
 ) -> None:
-    """Upload one artifact file to the private Hugging Face Hub repository."""
+    """Upload one artifact file to the private Hugging Face Hub repository with retries."""
     from huggingface_hub import HfApi
 
     api = HfApi(token=hf_token)
-    api.upload_file(
-        path_or_fileobj=str(local_path),
-        path_in_repo=path_in_repo,
-        repo_id=hf_repo,
-        repo_type="dataset",
-    )
+    for attempt in range(1, max_retries + 1):
+        try:
+            api.upload_file(
+                path_or_fileobj=str(local_path),
+                path_in_repo=path_in_repo,
+                repo_id=hf_repo,
+                repo_type="dataset",
+            )
+            return
+        except Exception as exc:
+            if attempt >= max_retries:
+                raise
+            wait_s = min(30.0, retry_backoff_seconds * (2 ** (attempt - 1)))
+            print(
+                f"[m0-retry] HF upload failed for {path_in_repo} ({type(exc).__name__}: {exc}); "
+                f"retrying in {wait_s:.1f}s ({attempt}/{max_retries})...",
+                flush=True,
+            )
+            time.sleep(wait_s)
 
 
 def _load_bucket_state(
@@ -177,7 +234,7 @@ def prepare_bucket(
     train_manifest_path = bucket_dir / "train" / f"{bucket}_train_manifest.json"
     val_manifest_path = bucket_dir / "val" / f"{bucket}_val_manifest.json"
     prev_tokens = int(state.get("seen_tokens", 0))
-    if prev_tokens >= max_tokens or (state.get("completed") and prev_tokens >= max_tokens):
+    if prev_tokens >= max_tokens or (state.get("source_exhausted") and prev_tokens > 0):
         if not train_manifest_path.exists() or not val_manifest_path.exists():
             if hf_repo:
                 from huggingface_hub import hf_hub_download
@@ -191,15 +248,18 @@ def prepare_bucket(
                         token=hf_token,
                     )
                     out_p.write_text(Path(dl).read_text(encoding="utf-8"), encoding="utf-8")
-        print(f"[skip] Bucket {bucket} already reached target ({prev_tokens:,} >= {max_tokens:,} tokens).")
+        reason = "target reached" if prev_tokens >= max_tokens else "source exhausted"
+        print(f"[skip] Bucket {bucket} already done ({reason}: {prev_tokens:,} / {max_tokens:,} tokens).")
         return train_manifest_path, val_manifest_path
 
     # Expanding an earlier smaller run (e.g. 3B -> 20B) must clear the old completed flag.
     state["completed"] = False
+    state["source_exhausted"] = False
     progress_state: dict[str, Any] = {
         "seen_docs": int(state.get("seen_docs", 0)),
         "seen_tokens": prev_tokens,
         "timed_out": False,
+        "source_exhausted": False,
     }
 
     def _make_flush_cb(split: str) -> Any:
@@ -262,7 +322,12 @@ def prepare_bucket(
             f"train_tokens={train_meta['total_tokens']}, val_tokens={val_meta['total_tokens']}"
         )
 
-    state["completed"] = not bool(progress_state.get("timed_out", False))
+    timed_out = bool(progress_state.get("timed_out", False))
+    source_exhausted = bool(progress_state.get("source_exhausted", False))
+    state["completed"] = (not timed_out) and (
+        int(progress_state["seen_tokens"]) >= max_tokens or source_exhausted
+    )
+    state["source_exhausted"] = source_exhausted
     state["seen_docs"] = progress_state["seen_docs"]
     state["seen_tokens"] = progress_state["seen_tokens"]
     if hf_repo:
@@ -309,8 +374,8 @@ def main() -> None:
             from kaggle_secrets import UserSecretsClient
 
             args.hf_token = UserSecretsClient().get_secret("HF_TOKEN")
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"[warn] Kaggle secret HF_TOKEN unavailable ({type(exc).__name__}: {exc})", flush=True)
 
     raw_cfg = load_yaml_config(args.config)
     pretrain_cfg = raw_cfg["pretrain"]
@@ -382,8 +447,10 @@ def main() -> None:
         if args.max_session_minutes > 0
         else None
     )
+    session_timed_out = False
     for bucket_name, bucket_tokens in buckets:
         if deadline is not None and time.monotonic() >= deadline:
+            session_timed_out = True
             print("[m0-exit] Session budget reached before next bucket; re-run to resume.", flush=True)
             break
         print(f"=== Preparing bucket={bucket_name} target_tokens={bucket_tokens:,} ===", flush=True)
@@ -402,6 +469,57 @@ def main() -> None:
         )
         print(f"Train manifest: {train_m}", flush=True)
         print(f"Val manifest:   {val_m}", flush=True)
+
+    summary_rows: list[dict[str, Any]] = []
+    all_complete = not session_timed_out
+    for bucket_name, bucket_tokens in buckets:
+        st = _load_bucket_state(
+            args.output_dir / bucket_name / "state.json",
+            bucket_name,
+            hf_repo=args.hf_repo,
+            hf_token=args.hf_token,
+        )
+        done = bool(st.get("completed")) or int(st.get("seen_tokens", 0)) >= bucket_tokens
+        if not done:
+            all_complete = False
+        row = {
+            "bucket": bucket_name,
+            "seen_tokens": int(st.get("seen_tokens", 0)),
+            "target_tokens": int(bucket_tokens),
+            "train_shards": len(st.get("train_shards", [])),
+            "val_shards": len(st.get("val_shards", [])),
+            "completed": done,
+            "source_exhausted": bool(st.get("source_exhausted", False)),
+        }
+        summary_rows.append(row)
+        print(
+            f"[m0-summary] {bucket_name}: {row['seen_tokens']:,} / {row['target_tokens']:,} tokens "
+            f"(train_shards={row['train_shards']}, val_shards={row['val_shards']}, completed={done})",
+            flush=True,
+        )
+
+    summary_payload = {
+        "all_complete": all_complete,
+        "total_seen_tokens": sum(r["seen_tokens"] for r in summary_rows),
+        "total_target_tokens": sum(r["target_tokens"] for r in summary_rows),
+        "buckets": summary_rows,
+    }
+    summary_path = args.output_dir / "m0_summary.json"
+    summary_path.parent.mkdir(parents=True, exist_ok=True)
+    summary_path.write_text(json.dumps(summary_payload, indent=2), encoding="utf-8")
+    if args.hf_repo:
+        _upload_file_to_hf(
+            summary_path,
+            "shards/m0_summary.json",
+            args.hf_repo,
+            args.hf_token,
+        )
+    status_label = "ALL_BUCKETS_COMPLETE" if all_complete else "RESUME_NEEDED"
+    print(
+        f"[m0-status] {status_label}: {summary_payload['total_seen_tokens']:,} / "
+        f"{summary_payload['total_target_tokens']:,} tokens",
+        flush=True,
+    )
 
 
 if __name__ == "__main__":

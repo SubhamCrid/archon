@@ -27,7 +27,7 @@ Every hard constraint below was verified against hardware specs, Hugging Face sc
 - **Kaggle CPU (Tokenizer & M0 Sharding):**
   - **0 GPU/TPU quota cost**, 12h max session.
 - **CLI Secret Attachment Rule:**
-  - `kaggle kernels push` cannot bind secrets to a brand-new notebook slug. After pushing a new slug the first time, open it once in the Kaggle UI (**Add-ons → Secrets**) and toggle `HF_TOKEN` (and `GITHUB_TOKEN`) on. Subsequent CLI pushes preserve the binding.
+  - `kaggle kernels push` cannot bind secrets to a brand-new notebook slug (and Kaggle CLI pushes can drop UI secret toggles). Push with `--no-run` (or after pushing), open the kernel in the Kaggle UI (**Add-ons → Secrets**), toggle `HF_TOKEN` (and `GITHUB_TOKEN`) ON, and click **Save & Run All**.
 
 ---
 

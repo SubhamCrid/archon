@@ -23,8 +23,8 @@ def _export_kaggle_secret(name: str) -> None:
         val = UserSecretsClient().get_secret(name)
         if val:
             os.environ[name] = val
-    except Exception:
-        pass
+    except Exception as exc:
+        print(f"[warn] Kaggle secret {name} not loaded ({type(exc).__name__}: {exc})", flush=True)
 
 
 def main() -> None:
