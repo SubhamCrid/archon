@@ -307,7 +307,10 @@ def run_sft(
         if base_dir is None:
             raise RuntimeError(f"Could not find base pretrain checkpoint at {resolved_base}")
         template = {"params": jax.device_get(params), "opt_state": jax.device_get(opt_state)}
-        restored = ocp.PyTreeCheckpointer().restore(str(base_dir / "orbax"), item=template)
+        try:
+            restored = ocp.PyTreeCheckpointer().restore(str(base_dir / "orbax"), item=template)
+        except Exception:
+            restored = ocp.PyTreeCheckpointer().restore(str(base_dir / "orbax"))
         params = restored["params"]
         base_meta = json.loads((base_dir / "trainer_meta.json").read_text(encoding="utf-8"))
         print(

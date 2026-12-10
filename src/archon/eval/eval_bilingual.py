@@ -12,6 +12,7 @@ from archon.protocol import (
     DEFAULT_SYSTEM_PROMPT,
     EOS_TOKEN,
     IM_END,
+    PAD_TOKEN,
     format_conversation,
     parse_tool_calls,
 )
@@ -81,7 +82,7 @@ def _generate_reply_hf(
     for stop_tok in (IM_END, EOS_TOKEN):
         if stop_tok in text:
             text = text.split(stop_tok, 1)[0]
-    return text.strip()
+    return text.replace(PAD_TOKEN, "").strip()
 
 
 def evaluate_bfcl_slice(

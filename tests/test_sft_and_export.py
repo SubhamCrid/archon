@@ -142,6 +142,20 @@ def test_sft_normalizers_and_identity_dialogues() -> None:
         {"name": "Market Trends API", "arguments": {"trend_type": "MARKET_INDEXES", "country": "us"}}
     ]
 
+    # JSON booleans/null in ToolACE calls should also parse cleanly.
+    toolace_json_row = {
+        "system": 'Here is a list of functions in JSON format that you can invoke:\n[{"name": "Search"}].',
+        "conversations": [
+            {"from": "user", "value": "Search with flags"},
+            {"from": "assistant", "value": '[Search(active=true, limit=null, tags=["a", false])]'},
+        ],
+    }
+    norm_json = normalize_toolace_row(toolace_json_row)
+    assert norm_json is not None
+    assert norm_json["messages"][2]["tool_calls"] == [
+        {"name": "Search", "arguments": {"active": True, "limit": None, "tags": ["a", False]}}
+    ]
+
     # Base64 blobs should be filtered out cleanly.
     toolace_row["conversations"][2]["value"] = "data:image/png;base64,AAAA"
     assert normalize_toolace_row(toolace_row) is None

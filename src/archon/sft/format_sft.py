@@ -83,6 +83,24 @@ def _split_top_level_args(text: str, sep: str = ",") -> list[str]:
     return parts
 
 
+def _eval_ast_value(node: ast.AST) -> Any:
+    """Evaluate AST literal, also supporting JSON `true`/`false`/`null` identifiers."""
+    if isinstance(node, ast.Name):
+        if node.id == "true":
+            return True
+        if node.id == "false":
+            return False
+        if node.id == "null":
+            return None
+    if isinstance(node, ast.List):
+        return [_eval_ast_value(e) for e in node.elts]
+    if isinstance(node, ast.Tuple):
+        return tuple(_eval_ast_value(e) for e in node.elts)
+    if isinstance(node, ast.Dict):
+        return {_eval_ast_value(k): _eval_ast_value(v) for k, v in zip(node.keys, node.values) if k is not None}
+    return ast.literal_eval(node)
+
+
 def _parse_toolace_call_list(raw_text: str) -> list[dict[str, Any]] | None:
     """Parse ToolACE `[Func Name(arg1="val", ...), ...]` syntax into Archon `tool_calls`."""
     stripped = raw_text.strip()
@@ -110,7 +128,7 @@ def _parse_toolace_call_list(raw_text: str) -> list[dict[str, Any]] | None:
                 for kw in node.body.keywords:
                     if kw.arg is None:
                         return None
-                    arguments[kw.arg] = ast.literal_eval(kw.value)
+                    arguments[kw.arg] = _eval_ast_value(kw.value)
             except Exception:
                 return None
         calls.append({"name": name, "arguments": arguments})

@@ -324,17 +324,30 @@ def _try_download_latest_checkpoint(
     meta_local = ckpt_root / "latest_meta.json"
     if not meta_local.exists() and hf_repo:
         try:
-            from huggingface_hub import snapshot_download
+            from huggingface_hub import hf_hub_download, snapshot_download
+
+            dl_dir = ckpt_root / "_hf_restore"
+            meta_dl = hf_hub_download(
+                repo_id=hf_repo,
+                repo_type="dataset",
+                filename=f"{remote_prefix}/latest_meta.json",
+                local_dir=str(dl_dir),
+                token=hf_token,
+            )
+            latest_meta = json.loads(Path(meta_dl).read_text(encoding="utf-8"))
+            latest_step = int(latest_meta["step"])
+            step_name = f"step_{latest_step:07d}"
 
             snapshot_download(
                 repo_id=hf_repo,
                 repo_type="dataset",
-                allow_patterns=[f"{remote_prefix}/**"],
-                local_dir=str(ckpt_root / "_hf_restore"),
+                allow_patterns=[f"{remote_prefix}/latest_meta.json", f"{remote_prefix}/{step_name}/**"],
+                local_dir=str(dl_dir),
                 token=hf_token,
             )
-            restored_dir = ckpt_root / "_hf_restore" / remote_prefix
+            restored_dir = dl_dir / remote_prefix
             if (restored_dir / "latest_meta.json").exists():
+                ckpt_root.mkdir(parents=True, exist_ok=True)
                 for item in restored_dir.iterdir():
                     dst = ckpt_root / item.name
                     if dst.exists():
