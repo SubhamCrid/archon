@@ -16,6 +16,7 @@ import faulthandler
 import json
 import os
 import sys
+import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -40,6 +41,7 @@ def iter_bucket_tokens(
     initial_tokens: int = 0,
     use_json_fallback: bool = False,
     progress_state: dict[str, Any] | None = None,
+    deadline_monotonic: float | None = None,
 ) -> Iterator[list[int]]:
     """Stream raw text for a bucket and yield token ID lists up to `max_tokens`."""
     from tokenizers import Tokenizer
@@ -55,6 +57,11 @@ def iter_bucket_tokens(
     for doc_idx, text in enumerate(texts):
         if doc_idx < skip_docs:
             continue
+        if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+            if progress_state is not None:
+                progress_state["timed_out"] = True
+            print(f"[m0-exit] Reached session time limit while streaming {bucket}; flushing safely.", flush=True)
+            break
         ids = tok.encode(text, add_special_tokens=False).ids
         if not ids:
             continue
@@ -150,6 +157,7 @@ def prepare_bucket(
     hf_token: str | None = None,
     use_json_fallback: bool = False,
     delete_after_upload: bool = True,
+    deadline_monotonic: float | None = None,
 ) -> tuple[Path, Path]:
     """Tokenize, pack, and optionally HF-stream one corpus bucket."""
     from tokenizers import Tokenizer
@@ -168,13 +176,30 @@ def prepare_bucket(
 
     train_manifest_path = bucket_dir / "train" / f"{bucket}_train_manifest.json"
     val_manifest_path = bucket_dir / "val" / f"{bucket}_val_manifest.json"
-    if state.get("completed") and train_manifest_path.exists() and val_manifest_path.exists():
-        print(f"[skip] Bucket {bucket} already completed ({state.get('seen_tokens', 0)} tokens).")
+    prev_tokens = int(state.get("seen_tokens", 0))
+    if prev_tokens >= max_tokens or (state.get("completed") and prev_tokens >= max_tokens):
+        if not train_manifest_path.exists() or not val_manifest_path.exists():
+            if hf_repo:
+                from huggingface_hub import hf_hub_download
+
+                for split, out_p in (("train", train_manifest_path), ("val", val_manifest_path)):
+                    out_p.parent.mkdir(parents=True, exist_ok=True)
+                    dl = hf_hub_download(
+                        repo_id=hf_repo,
+                        repo_type="dataset",
+                        filename=f"shards/{bucket}/{split}/{out_p.name}",
+                        token=hf_token,
+                    )
+                    out_p.write_text(Path(dl).read_text(encoding="utf-8"), encoding="utf-8")
+        print(f"[skip] Bucket {bucket} already reached target ({prev_tokens:,} >= {max_tokens:,} tokens).")
         return train_manifest_path, val_manifest_path
 
+    # Expanding an earlier smaller run (e.g. 3B -> 20B) must clear the old completed flag.
+    state["completed"] = False
     progress_state: dict[str, Any] = {
         "seen_docs": int(state.get("seen_docs", 0)),
-        "seen_tokens": int(state.get("seen_tokens", 0)),
+        "seen_tokens": prev_tokens,
+        "timed_out": False,
     }
 
     def _make_flush_cb(split: str) -> Any:
@@ -207,6 +232,7 @@ def prepare_bucket(
         initial_tokens=int(state.get("seen_tokens", 0)),
         use_json_fallback=use_json_fallback,
         progress_state=progress_state,
+        deadline_monotonic=deadline_monotonic,
     )
 
     train_initial = list(state.get("train_shards", []))
@@ -236,7 +262,7 @@ def prepare_bucket(
             f"train_tokens={train_meta['total_tokens']}, val_tokens={val_meta['total_tokens']}"
         )
 
-    state["completed"] = True
+    state["completed"] = not bool(progress_state.get("timed_out", False))
     state["seen_docs"] = progress_state["seen_docs"]
     state["seen_tokens"] = progress_state["seen_tokens"]
     if hf_repo:
@@ -276,6 +302,7 @@ def main() -> None:
     parser.add_argument("--keep-local", action="store_true", help="Do not unlink shards after HF upload.")
     parser.add_argument("--train-tokenizer", action="store_true", help="Train + verify tokenizer before packing.")
     parser.add_argument("--tokenizer-mb", type=int, default=450)
+    parser.add_argument("--max-session-minutes", type=int, default=690, help="Graceful CPU exit before 12h Kaggle limit.")
     args = parser.parse_args()
     if not args.hf_token:
         try:
@@ -290,7 +317,23 @@ def main() -> None:
     tok_cfg = raw_cfg["tokenizer"]
     mix: dict[str, float] = {k: float(v) for k, v in pretrain_cfg["mix"].items()}
 
-    if args.train_tokenizer:
+    if args.hf_repo and not args.tokenizer.exists():
+        try:
+            from huggingface_hub import hf_hub_download
+
+            dl_tok = hf_hub_download(
+                repo_id=args.hf_repo,
+                repo_type="dataset",
+                filename="tokenizer/tokenizer.json",
+                token=args.hf_token,
+            )
+            args.tokenizer.parent.mkdir(parents=True, exist_ok=True)
+            args.tokenizer.write_bytes(Path(dl_tok).read_bytes())
+            print(f"[m0] Reusing existing tokenizer from {args.hf_repo}/tokenizer/tokenizer.json", flush=True)
+        except Exception:
+            pass
+
+    if args.train_tokenizer and not args.tokenizer.exists():
         from archon.tokenizer.check_fertility import assert_m0_tokenizer_gate
         from archon.tokenizer.train_tokenizer import (
             iter_byte_balanced_corpus,
@@ -334,7 +377,15 @@ def main() -> None:
         )
         buckets = [(args.bucket, default_single)]
 
+    deadline = (
+        time.monotonic() + float(args.max_session_minutes) * 60.0
+        if args.max_session_minutes > 0
+        else None
+    )
     for bucket_name, bucket_tokens in buckets:
+        if deadline is not None and time.monotonic() >= deadline:
+            print("[m0-exit] Session budget reached before next bucket; re-run to resume.", flush=True)
+            break
         print(f"=== Preparing bucket={bucket_name} target_tokens={bucket_tokens:,} ===", flush=True)
         train_m, val_m = prepare_bucket(
             bucket=bucket_name,
@@ -347,6 +398,7 @@ def main() -> None:
             hf_token=args.hf_token,
             use_json_fallback=args.use_json_fallback,
             delete_after_upload=not args.keep_local,
+            deadline_monotonic=deadline,
         )
         print(f"Train manifest: {train_m}", flush=True)
         print(f"Val manifest:   {val_m}", flush=True)

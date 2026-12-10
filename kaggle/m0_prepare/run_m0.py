@@ -10,7 +10,7 @@ from pathlib import Path
 
 BOOTSTRAP_URL = "https://raw.githubusercontent.com/SubhamCrid/archon/main/scripts/kaggle_bootstrap.py"
 HF_REPO = os.environ.get("ARCHON_HF_REPO", "SubhamCrid/archon-artifacts")
-M0_MODE = os.environ.get("ARCHON_M0_MODE", "pilot-3b")  # "pilot-3b" or "full-20b"
+M0_MODE = os.environ.get("ARCHON_M0_MODE", "full-20b")  # "pilot-3b" or "full-20b"
 USE_JSON_FALLBACK = os.environ.get("ARCHON_USE_JSON_FALLBACK", "0") == "1"
 
 
