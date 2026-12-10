@@ -30,6 +30,9 @@ MODE_PACKAGES: dict[str, tuple[str, ...]] = {
         "optax>=0.2.3",
         "orbax-checkpoint>=0.6.0",
         "huggingface_hub>=0.25.0",
+        "tokenizers>=0.20.0",
+        "datasets>=3.0.0",
+        "safetensors>=0.4.0",
         "pyyaml>=6.0",
     ),
     "sft": (
@@ -40,6 +43,8 @@ MODE_PACKAGES: dict[str, tuple[str, ...]] = {
         "rank-bm25>=0.2.2",
         "trafilatura>=1.12.0",
         "huggingface_hub>=0.25.0",
+        "safetensors>=0.4.0",
+        "pyyaml>=6.0",
     ),
 }
 

@@ -74,3 +74,37 @@ pretrain:
     hinglish: 0.06
     code_python_edu: 0.12
     code_json: 0.08
+
+sft:
+  pilot_examples: 25000
+  full_examples: 250000
+  pilot_seq_len: 2048
+  full_seq_len: 4096
+  global_batch_size: 64             # 4 seqs/chip * 2 grad_accum * 8 chips = 64
+  micro_batch_size_per_chip: 4
+  grad_accum_steps: 2
+  epochs: 2
+  peak_lr: 3.0e-5
+  min_lr: 3.0e-6
+  warmup_fraction: 0.05
+  weight_decay: 0.01
+  beta1: 0.9
+  beta2: 0.95
+  grad_clip_norm: 1.0
+  dtype: bfloat16
+  chunked_ce_size: 2048
+  use_splash: "auto"
+  auto_tune_hbm: true
+  hbm_budget_gib: 14.5
+  log_every_steps: 5
+  checkpoint_every_steps: 250
+  checkpoint_every_minutes: 25
+  max_session_minutes: 495
+  eval_every_steps: 50
+  mix:
+    toolace: 0.25
+    indic_align: 0.25
+    hinglish_instruct: 0.15
+    smoltalk: 0.25
+    web_sandbox: 0.06
+    identity: 0.04

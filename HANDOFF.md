@@ -86,6 +86,12 @@
 - **Phase 3B Step 1 (`pilot-3b` Pretrain) PASSED:** Completed `step 5,723 / 5,723` (`3,000,500,224` tokens, final train loss `2.7697`) on `TPU v5e-8` using `fast_ga4_noremat` (`remat_n=0, ce=4096, ce_remat=True`).
   - Measured throughput: **`159,515 tok/s` (`3.29s/step`, `10.95 GiB/chip`)** at `seq=2048`, **`128,215 tok/s` (`4.09s/step`, `11.25 GiB/chip`)** at `seq=4096` (~`37.5–38h` projected for `20B`).
   - Final 4-domain val losses (`step 5723`): `en=2.9235`, `hi_deva=3.0416`, `hinglish=2.6825`, `code_json=1.5191` — all 4 domains dropped cleanly with zero divergence.
+- **Phase 3B Step 2 Code Implemented & Locally Verified (`30/30` `pytest` passing):**
+  - `src/archon/sft/offline_web_sandbox.py` (`OfflineWebSandbox` BM25 + 404/empty abstention + `trafilatura`-compatible `format_webpage_markdown`, `WEB_TOOLS`, cross-lingual web-QA generator).
+  - `src/archon/sft/format_sft.py` (verified HF schema normalizers for `Team-ACE/ToolACE`, `ai4bharat/indic-align`, `DSMJ910/hinglish-instruct-10k`, `HuggingFaceTB/smoltalk`, `Subham Roy` identity dialogues, exact assistant-only loss masking, and EOS-isolated SFT sequence packing).
+  - `src/archon/export/to_hf.py` (Flax/Orbax → HF `LlamaForCausalLM` `safetensors` exporter + `build_jinja_chat_template()` + pure-NumPy Llama reference verifier).
+  - `src/archon/train/sft.py` + `scripts/kaggle_sft.py` + `kaggle/sft_tpu/` (`TPU v5e-8` masked SFT starting from `checkpoints/pilot-3b` + automatic HF `float16` export to `hf_exports/pilot-3b-sft`).
+  - `src/archon/eval/eval_bilingual.py` + `scripts/kaggle_eval.py` + `kaggle/eval_t4/` (`T4 x2` `FP16` bilingual fluency, Devanagari integrity, **Subham Roy** identity, offline web-QA tool loop, and optional BFCL slice).
 
 ### Master Progress Tracker (Done / In Progress / Pending)
 
@@ -94,7 +100,7 @@
 - [x] **Phase 2 (`M0`):** `49,152` balanced tokenizer + `3B` pilot `uint16` shards (`train` + `val` across 7 buckets) on HF Hub.
 - [x] **Phase 3A (`M1` Smoke):** TPU v5e-8 10-step smoke + Orbax save/restore roundtrip passed.
 - [x] **Phase 3B (Step 1 — Pretrain `3B` Pilot):** Completed `step 5,723 / 5,723` (`3.00B` tokens, train loss `2.7697`, 4-domain val `en=2.9235 hi_deva=3.0416 hinglish=2.6825 code_json=1.5191`) and uploaded final checkpoint to `checkpoints/pilot-3b/`.
-- [/] **Phase 3B (Step 2 — Quick Pilot SFT + Eval):** Next up — implement & run Quick Pilot SFT (`~25k` curated dialogues on `TPU v5e-8`, ~25m) + `eval_bilingual.py` (`T4 x2` FP16, ~20m) and verify **3B Gate Pass Criteria**.
+- [/] **Phase 3B (Step 2 — Quick Pilot SFT + Eval):** Code & `30/30` unit tests ready; next step is running `subhamcrid/archon-sft-tpu` (`pilot-3b` SFT on `TPU v5e-8`, ~15–25m) and `subhamcrid/archon-eval-t4` (`T4 x2` FP16 eval, ~15–20m) to verify **3B Gate Pass Criteria**.
 - [ ] **Phase 4A (Expand M0 `3B -> 20B`):** Run `archon-m0-prepare` on Kaggle CPU (`0` GPU/TPU quota) up to `20B` tokens (~40 GB on HF Hub).
 - [ ] **Phase 4B (`20B` WSD Pretrain):** Run `20B` WSD on `TPU v5e-8` (`0B->16B @ 2048`, `16B->17B @ 4096` saving `ckpt-17B-plateau`, `17B->20B` decay; exact multi-session schedule based on measured `tokens/sec`).
 - [ ] **Phase 4C (Synthetic Bilingual Bridge):** Implement & run `synth_t4.py` (`Qwen3-4B` FP16 on `T4 x2`) for ~25k–35k cross-lingual + abstention + **Subham Roy** identity dialogues.
