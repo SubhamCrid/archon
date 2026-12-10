@@ -1,4 +1,4 @@
-"""CLI runner for bilingual, creator-identity, and tool-calling eval on T4 x2 (FP16)."""
+"""CLI runner for T4 GPU Pilot SFT + bilingual/tool-calling evaluation (FP16)."""
 
 from __future__ import annotations
 
@@ -7,10 +7,13 @@ import os
 from pathlib import Path
 
 from archon.eval.eval_bilingual import run_bilingual_eval
+from archon.train.sft_t4 import run_pilot_sft_t4
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Evaluate an exported Archon HF checkpoint.")
+    parser = argparse.ArgumentParser(description="Run Archon T4 FP16 Pilot SFT and/or Bilingual Eval.")
+    parser.add_argument("--config", type=Path, default=Path("configs/archon_150m.yaml"))
+    parser.add_argument("--job", choices=("pilot-sft-eval", "eval-only"), default="pilot-sft-eval")
     parser.add_argument("--model-dir", type=Path, default=Path("/tmp/archon_eval/model_dir"))
     parser.add_argument("--hf-repo", type=str, default=os.environ.get("ARCHON_HF_REPO"))
     parser.add_argument("--hf-token", type=str, default=os.environ.get("HF_TOKEN"))
@@ -28,8 +31,18 @@ def main() -> None:
         except Exception:
             pass
 
+    model_dir = args.model_dir
+    if args.job == "pilot-sft-eval":
+        sft_summary = run_pilot_sft_t4(
+            config_path=args.config,
+            hf_repo=args.hf_repo,
+            hf_token=args.hf_token,
+        )
+        print(f"Pilot T4 SFT summary: {sft_summary}", flush=True)
+        model_dir = Path(sft_summary["hf_export_dir"])
+
     report = run_bilingual_eval(
-        model_dir_or_repo=args.model_dir,
+        model_dir_or_repo=model_dir,
         hf_repo=args.hf_repo,
         hf_token=args.hf_token,
         hf_subpath=args.hf_subpath,

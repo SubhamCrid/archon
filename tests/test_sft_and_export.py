@@ -36,6 +36,7 @@ from archon.sft.offline_web_sandbox import (
     generate_offline_web_qa_dialogues,
 )
 from archon.train.sft import build_sft_plan, compute_sft_lr
+from archon.train.sft_t4 import build_length_bucketed_batches
 
 
 class _CharMockTokenizer:
@@ -260,3 +261,33 @@ def test_eval_scoring_helpers() -> None:
     assert not has_clean_devanagari("ा गलत मात्रा")
     assert score_identity_response("I am Archon, trained by Subham Roy.")
     assert not score_identity_response("I am ChatGPT by OpenAI.")
+
+
+def test_t4_length_bucketed_batches_mask_padding_and_prompts() -> None:
+    tok = _CharMockTokenizer()
+    ex_short = tokenize_conversation_with_loss_mask(
+        tok,
+        [
+            {"role": "system", "content": "Archon"},
+            {"role": "user", "content": "Hi"},
+            {"role": "assistant", "content": "Hey!"},
+        ],
+        max_seq_len=256,
+    )
+    ex_long = tokenize_conversation_with_loss_mask(
+        tok,
+        [
+            {"role": "system", "content": "Archon"},
+            {"role": "user", "content": "Tell me something longer"},
+            {"role": "assistant", "content": "Sure, here is a longer bilingual answer."},
+        ],
+        max_seq_len=256,
+    )
+    assert ex_short is not None and ex_long is not None
+    batches = build_length_bucketed_batches([ex_short, ex_long], batch_size=2, pad_id=0, align_to=16)
+    assert len(batches) == 1
+    b = batches[0]
+    assert b["input_ids"].shape[0] == 2
+    assert b["input_ids"].shape[1] % 16 == 0
+    assert (b["labels"][b["attention_mask"] == 0] == -100).all()
+    assert (b["labels"] != -100).sum() > 0

@@ -63,8 +63,7 @@ Run `scripts/kaggle_pretrain.py --mode smoke`:
 
 ### Step 3B: 3B-Token Validation Gate (Headless Commits — Laptop OFF)
 - **Pretrain 3B (`~3–4.5h` on `TPU v5e-8`):** `2.4B` @ `seq_len=2048` → `0.6B` @ `seq_len=4096`.
-- **Quick Pilot SFT (`~25m`):** ~25k curated rows (`ToolACE` + `indic-align` + `hinglish-instruct-10k` + `smoltalk` + `Subham Roy` identity + ~1k offline web-QA rows).
-- **Quick Eval (`~20m` on `T4 x2`):** Run `eval_bilingual.py`.
+- **Quick Pilot SFT + Eval (`~15–25m` combined on `GPU T4 x2` FP16, saving TPU quota & queue):** Converts `checkpoints/pilot-3b` to HF `LlamaForCausalLM`, runs ~25k curated rows (`ToolACE` + `indic-align` + `hinglish-instruct-10k` + `smoltalk` + `Subham Roy` identity + ~1.5k offline web-QA rows via `sft_t4.py`), and immediately runs `eval_bilingual.py`.
 - **3B Gate Pass/Fail Criteria:**
   - **PASS:** Validation loss drops smoothly in all 4 buckets (`en`, `hi_deva`, `hinglish`, `code_json`); EN/HI-Deva/Hinglish output is grammatically readable; SFT emits valid `<|tool_call|>...<|/tool_call|>` on basic `web_search` / `fetch_webpage` prompts and remembers it was trained by **Subham Roy**.
   - **FAIL (DO NOT scale to 20B):** Any language bucket stays flat/diverges, Devanagari garbles, TPU MFU stalls below ~15% due to I/O, or SFT ignores tool tags. Fix root cause before spending 20B quota.

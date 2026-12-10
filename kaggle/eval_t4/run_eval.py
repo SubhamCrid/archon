@@ -1,4 +1,4 @@
-"""Kaggle T4 GPU script kernel for Archon bilingual + tool-calling evaluation (FP16)."""
+"""Kaggle T4 GPU script kernel for Pilot SFT + bilingual/tool evaluation (FP16)."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ from pathlib import Path
 
 BOOTSTRAP_URL = "https://raw.githubusercontent.com/SubhamCrid/archon/main/scripts/kaggle_bootstrap.py"
 HF_REPO = os.environ.get("ARCHON_HF_REPO", "SubhamCrid/archon-artifacts")
+T4_JOB = os.environ.get("ARCHON_T4_JOB", "pilot-sft-eval")  # "pilot-sft-eval" or "eval-only"
 EVAL_TAG = os.environ.get("ARCHON_EVAL_TAG", "pilot-3b-sft")
 
 
@@ -43,6 +44,10 @@ def main() -> None:
     cmd = [
         sys.executable,
         str(repo_dir / "scripts" / "kaggle_eval.py"),
+        "--config",
+        str(repo_dir / "configs" / "archon_150m.yaml"),
+        "--job",
+        T4_JOB,
         "--hf-repo",
         HF_REPO,
         "--eval-tag",

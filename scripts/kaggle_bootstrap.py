@@ -44,6 +44,7 @@ MODE_PACKAGES: dict[str, tuple[str, ...]] = {
         "trafilatura>=1.12.0",
         "huggingface_hub>=0.25.0",
         "safetensors>=0.4.0",
+        "orbax-checkpoint>=0.6.0",
         "pyyaml>=6.0",
     ),
 }
