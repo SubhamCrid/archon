@@ -83,7 +83,9 @@
 - **Phase 0 (Accounts & CLI):** Private HF repo `SubhamCrid/archon-artifacts` created, gated datasets (`bigcode/starcoderdata`, `Salesforce/xlam-function-calling-60k`) accepted, `HF_TOKEN` attached in Kaggle UI Secrets, and Kaggle CLI (`>= 1.8.0`) authenticated via `~/.kaggle/access_token` (`subhamcrid`).
 - **Phase 2 (`M0`) PASSED:** `subhamcrid/archon-m0-prepare` (`Version #5`) completed in ~3h53m; trained 440.5 MiB balanced `49,152` tokenizer + uploaded 3B pilot shards across all 7 buckets (`train` + `val`) to `SubhamCrid/archon-artifacts`.
 - **Phase 3A (`M1` Smoke) PASSED:** `subhamcrid/archon-pretrain-tpu` (`--mode smoke`) completed cleanly on `TPU v5e-8` (`JAX 0.11.0`, `8` chips, zero HBM OOM, loss `10.9647 -> 7.9185`, Orbax step-5 checkpoint roundtrip verified).
-- **Throughput & Async Pipeline Upgrade (`245d042`) Pushed & Verified Live:** Resumed `pilot-3b` cleanly from HF checkpoint (`98k -> 159,515 tok/s`, `3.29s/step` at `seq=2048` with zero shard-download stalls).
+- **Phase 3B Step 1 (`pilot-3b` Pretrain) PASSED:** Completed `step 5,723 / 5,723` (`3,000,500,224` tokens, final train loss `2.7697`) on `TPU v5e-8` using `fast_ga4_noremat` (`remat_n=0, ce=4096, ce_remat=True`).
+  - Measured throughput: **`159,515 tok/s` (`3.29s/step`, `10.95 GiB/chip`)** at `seq=2048`, **`128,215 tok/s` (`4.09s/step`, `11.25 GiB/chip`)** at `seq=4096` (~`37.5–38h` projected for `20B`).
+  - Final 4-domain val losses (`step 5723`): `en=2.9235`, `hi_deva=3.0416`, `hinglish=2.6825`, `code_json=1.5191` — all 4 domains dropped cleanly with zero divergence.
 
 ### Master Progress Tracker (Done / In Progress / Pending)
 
@@ -91,8 +93,8 @@
 - [x] **Phase 1 & M1:** Core config, protocol (`Subham Roy`), tokenizer, shard packer, transformer, chunked CE, stream loader, pretrain loop (`24/24` `pytest`).
 - [x] **Phase 2 (`M0`):** `49,152` balanced tokenizer + `3B` pilot `uint16` shards (`train` + `val` across 7 buckets) on HF Hub.
 - [x] **Phase 3A (`M1` Smoke):** TPU v5e-8 10-step smoke + Orbax save/restore roundtrip passed.
-- [/] **Phase 3B (Step 1 — Pretrain `3B` Pilot):** `subhamcrid/archon-pretrain-tpu` (`pilot-3b`) **RUNNING** on `TPU v5e-8` (`step 3,930 / 5,723`, `2.06B` tokens, loss `2.8446`, `3.29s/step` / `159,515 tok/s` at `seq=2048`). Next check: inspect `[attn]`, `[hbm-autotune]`, `seq=4096` speed, and 4-domain `[eval]` logs upon completion.
-- [ ] **Phase 3B (Step 2 — Quick Pilot SFT + Eval):** Implement & run Pilot SFT (`~25k` curated dialogues on `TPU v5e-8`) + `eval_bilingual.py` (`T4 x2` FP16) and verify **3B Gate Pass Criteria**.
+- [x] **Phase 3B (Step 1 — Pretrain `3B` Pilot):** Completed `step 5,723 / 5,723` (`3.00B` tokens, train loss `2.7697`, 4-domain val `en=2.9235 hi_deva=3.0416 hinglish=2.6825 code_json=1.5191`) and uploaded final checkpoint to `checkpoints/pilot-3b/`.
+- [/] **Phase 3B (Step 2 — Quick Pilot SFT + Eval):** Next up — implement & run Quick Pilot SFT (`~25k` curated dialogues on `TPU v5e-8`, ~25m) + `eval_bilingual.py` (`T4 x2` FP16, ~20m) and verify **3B Gate Pass Criteria**.
 - [ ] **Phase 4A (Expand M0 `3B -> 20B`):** Run `archon-m0-prepare` on Kaggle CPU (`0` GPU/TPU quota) up to `20B` tokens (~40 GB on HF Hub).
 - [ ] **Phase 4B (`20B` WSD Pretrain):** Run `20B` WSD on `TPU v5e-8` (`0B->16B @ 2048`, `16B->17B @ 4096` saving `ckpt-17B-plateau`, `17B->20B` decay; exact multi-session schedule based on measured `tokens/sec`).
 - [ ] **Phase 4C (Synthetic Bilingual Bridge):** Implement & run `synth_t4.py` (`Qwen3-4B` FP16 on `T4 x2`) for ~25k–35k cross-lingual + abstention + **Subham Roy** identity dialogues.

@@ -74,7 +74,7 @@ Run `scripts/kaggle_pretrain.py --mode smoke`:
 ## 5. Phase 4: Full `20B` WSD Pretrain & Post-Training Stack (`M2`–`M6`)
 
 1. **Full M0 Shard Prep (Kaggle CPU, Laptop OFF):** Stream & upload remaining shards up to `20B` tokens (~40 GB on HF Hub, or `30B` = ~60 GB if extending later).
-2. **`20B` WSD Pretraining (`TPU v5e-8`, Laptop OFF, ~2–3 sessions depending on measured `tokens/sec`):**
+2. **`20B` WSD Pretraining (`TPU v5e-8`, Laptop OFF, ~37.5–38h total at measured `159.5k @ 2048` / `128.2k @ 4096` tok/s across ~2 weekly resets):**
    - **0B → 16B:** `seq_len=2048` (Stage 1, `80%`), stable LR `6e-4`.
    - **16B → 17B:** Transition to `seq_len=4096` (Stage 2), still on stable LR `6e-4`. Save branchable **`ckpt-17B-plateau`** on HF Hub!
    - **17B → 20B:** Decay `6e-4 → 6e-5` at `seq_len=4096`. *(If later expanding to `30B`, branch directly from `ckpt-17B-plateau` to `27B` stable → `30B` decay.)*
