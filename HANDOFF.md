@@ -99,6 +99,9 @@
   - Audited `pilot-3b` TPU log: `SplashAttention` skipped by Kaggle `libtpu` age check (was probed twice), `ce_remat=False` OOMed (`24–48 GiB`), and `fast_ga4_noremat` left `3.25–3.55 GiB/chip` HBM free (`10.8m + 17.9m` compile).
   - Updated [transformer.py](src/archon/model/transformer.py) (precompute RoPE once, materialize mask inside `@jax.checkpoint`, `(G*Q)`-merged GQA matmul avoiding TPU `g=3` lane padding), [losses.py](src/archon/train/losses.py) (`optax.softmax_cross_entropy_with_integer_labels`), and [pretrain.py](src/archon/train/pretrain.py) (`remat_n=0`-first ladder up to `q_block=2048, ce=8192`, cached Splash probe, `/tmp/archon_jax_cache`, and Option B `--bench-profiles` support).
 
+- **Phase 4A (`M0 3B -> 20B` Shard Expansion) PASSED:** All 4 exclusive-bucket Kaggle CPU workers (`archon-m0-prepare`, `archon-m0-worker-a`, `archon-m0-worker-b`, `archon-m0-worker-c`) completed cleanly (`KernelWorkerStatus.COMPLETE`, `0` GPU/TPU quota).
+  - Verified on `SubhamCrid/archon-artifacts` (`shards/*/state.json` + manifests + `.npy` files): `all_completed=True`, `source_exhausted=False`, `missing=0` across all 7 buckets (`20,000,004,139` seen tokens = **`20.000B`**; **`206` train shards = `19,905,220,608` tokens (`19.905B`)** + **`14` val shards = `83,386,368` tokens (`0.0834B`)**).
+
 ### Master Progress Tracker (Done / In Progress / Pending)
 
 - [x] **Phase 0:** GitHub backup (`main`), private HF repo `SubhamCrid/archon-artifacts`, gated licenses, Kaggle secrets + CLI.
@@ -107,8 +110,8 @@
 - [x] **Phase 3A (`M1` Smoke):** TPU v5e-8 10-step smoke + Orbax save/restore roundtrip passed.
 - [x] **Phase 3B (Step 1 — Pretrain `3B` Pilot):** Completed `step 5,723 / 5,723` (`3.00B` tokens, train loss `2.7697`, 4-domain val `en=2.9235 hi_deva=3.0416 hinglish=2.6825 code_json=1.5191`) and uploaded final checkpoint to `checkpoints/pilot-3b/`.
 - [x] **Phase 3B (Step 2 — Quick Pilot SFT + Eval on `T4 x2`):** Passed (`gate_passed=True`, `BFCL=90%`, `identity=100%`, Devanagari matras intact); `hf_exports/pilot-3b-sft` + `eval_report.json` uploaded to HF Hub (`0` TPU quota spent).
-- [/] **Phase 4A (Expand M0 `3B -> 20B`):** All 4 exclusive-bucket Kaggle CPU workers are **RUNNING** simultaneously (`0` GPU/TPU quota, zero bucket overlap; `35/35` `pytest` passing): `archon-m0-prepare` (`en_fineweb_edu,hinglish`), `archon-m0-worker-a` (`hi_sangraha`), `archon-m0-worker-b` (`en_cosmopedia,code_json`), `archon-m0-worker-c` (`hi_fineweb2,code_python_edu`) — projected to complete all `20B` (~40 GB on HF Hub) in ~4–5.5h overnight.
-- [ ] **Phase 4B (`20B` WSD Pretrain):** Run `20B` WSD on `TPU v5e-8` (`0B->16B @ 2048`, `16B->17B @ 4096` saving `ckpt-17B-plateau`, `17B->20B` decay; exact multi-session schedule based on measured `tokens/sec`).
+- [x] **Phase 4A (Expand M0 `3B -> 20B`):** Completed across all 4 exclusive Kaggle CPU workers (`0` GPU/TPU quota); verified `20.000B` seen (`19.905B` packed train across `206` shards + `0.0834B` val across `14` shards, `0` missing) on `SubhamCrid/archon-artifacts`.
+- [/] **Phase 4B (`20B` WSD Pretrain):** Ready to launch Session 1 on `TPU v5e-8` (`kaggle/pretrain_tpu` configured for `full-20b` + `--bench-profiles` Option B; `0B->16B @ 2048`, `16B->17B @ 4096` saving `ckpt-17B-plateau`, `17B->20B` decay).
 - [ ] **Phase 4C (Synthetic Bilingual Bridge):** Implement & run `synth_t4.py` (`Qwen3-4B` FP16 on `T4 x2`) for ~25k–35k cross-lingual + abstention + **Subham Roy** identity dialogues.
 - [ ] **Phase 4D (Full Masked SFT):** Implement & run full SFT (`220k–280k` dialogues on `TPU v5e-8`, assistant-only loss) + `eval_bilingual.py` baseline.
 - [ ] **Phase 4E (Offline Sandbox RFT + DPO):** Implement `offline_web_sandbox.py` + `T4 x2` rollouts + static-shape `TPU v5e-8` DPO (`beta=0.1`) + verify eval lift.
