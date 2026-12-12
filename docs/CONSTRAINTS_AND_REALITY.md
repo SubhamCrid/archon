@@ -18,7 +18,7 @@ Every hard constraint below was verified against hardware specs, Hugging Face sc
 - **`TPU v5e-8` (Pretraining, Masked SFT, DPO):**
   - **8 chips × 16 GiB HBM = 128 GiB total HBM** (~197 TFLOPs BF16/chip = 1,576 TFLOPs total). Each chip only holds its own data-parallel slice in **16 GiB**!
   - **~20 hours/week** quota (requires phone + Persona identity verification).
-  - **9 hours max** per session; scripts must save + upload + **exit cleanly at 8h15m (`495` min)**.
+  - **9 hours max** per session; scripts must save + upload + **exit cleanly at 8h40m (`520` min)**.
   - **Queue Reality:** Both `Save & Run All` / `kaggle kernels push` AND interactive `/edit` TPU sessions regularly wait in `#500–#600` queues during peak hours. Never waste a queue wait on a separate short test run; `pretrain.py` uses compile-time `memory_analysis()` HBM auto-selection and a startup `SplashAttention` probe so real training jobs self-verify safely before step 1.
   - **CRITICAL `pip` Rule:** **NEVER run `pip install jax[tpu]` on Kaggle TPU VMs.** Upgrading `jax` breaks Kaggle's preinstalled `libtpu` binding. Install only compatible pure-Python/Flax/Optax packages around preinstalled `jax`.
 - **`GPU T4 x2` (Synthetic SFT Gen, Verifiable GRPO, Eval):**

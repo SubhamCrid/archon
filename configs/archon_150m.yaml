@@ -63,7 +63,7 @@ pretrain:
   log_every_steps: 10
   checkpoint_every_steps: 1000
   checkpoint_every_minutes: 25
-  max_session_minutes: 495          # 8h15m graceful exit before Kaggle 9h limit
+  max_session_minutes: 520          # 8h40m graceful exit before Kaggle 9h limit
   eval_every_steps: 500
   shard_tokens: 100_000_000         # ~200 MB per uint16 shard
   mix:
@@ -99,7 +99,7 @@ sft:
   log_every_steps: 5
   checkpoint_every_steps: 250
   checkpoint_every_minutes: 25
-  max_session_minutes: 495
+  max_session_minutes: 520
   eval_every_steps: 50
   mix:
     toolace: 0.25

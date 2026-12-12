@@ -25,3 +25,5 @@ def test_archon_150m_config_math() -> None:
     curr = pretrain["curriculum"]
     assert abs(curr["stage1_fraction"] + curr["stage2_fraction"] - 1.0) < 1e-6
     assert pretrain["micro_batch_size_per_chip"] * pretrain["grad_accum_steps"] * 8 == pretrain["global_batch_size"]
+    assert 60 <= pretrain["max_session_minutes"] <= 525
+    assert 60 <= raw["sft"]["max_session_minutes"] <= 525

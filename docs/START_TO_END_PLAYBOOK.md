@@ -52,7 +52,7 @@ All tests must pass before `git push`.
 
 ## 4. Phase 3: M1 TPU Build & 3B-Token End-to-End Validation Gate
 
-Build & locally unit-test `stream_loader.py` (`prefetch_shards=8`), `transformer.py` (GQA-native BF16-MXU Q-chunked attention + `SplashAttention` probe + selective `remat_every_n`), `losses.py` (BF16-MXU chunked CE with `float32` accumulation), and `pretrain.py` (compile-time HBM auto-selector + async batch/HF pipeline + WSD + 4-domain val eval + 8h15m exit).
+Build & locally unit-test `stream_loader.py` (`prefetch_shards=8`), `transformer.py` (GQA-native BF16-MXU Q-chunked attention + `SplashAttention` probe + selective `remat_every_n`), `losses.py` (BF16-MXU chunked CE with `float32` accumulation), and `pretrain.py` (compile-time HBM auto-selector + async batch/HF pipeline + WSD + 4-domain val eval + 8h40m exit).
 
 ### Step 3A: TPU Smoke Verification & Real Throughput Measurement
 *(Note: Because interactive `/edit` TPU sessions also wait in `#500–#600` queues, never waste a queue on a standalone smoke test after `M1`; `pretrain.py` runs compile-time `memory_analysis()` auto-selection and logs live `tokens/sec` inside real runs.)*
