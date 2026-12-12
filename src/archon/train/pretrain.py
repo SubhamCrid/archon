@@ -69,13 +69,13 @@ def build_candidate_hbm_profiles(
     base_grad_accum: int,
     base_ce_chunk: int,
 ) -> list[HBMProfile]:
-    """Return ordered HBM/speed profiles (`remat_n=0` first to prevent step slowdowns)."""
+    """Return ordered HBM/speed profiles (`remat_n=0` with `q=1024, ce=4096` first)."""
     raw = [
-        HBMProfile("fast_ga2_noremat_q2k_ce8k", 2, 0, 8192, True, 2048),
-        HBMProfile("fast_ga4_noremat_q2k_ce8k", 4, 0, 8192, True, 2048),
-        HBMProfile("fast_ga4_noremat_q2k", 4, 0, 4096, True, 2048),
+        HBMProfile("fast_ga2_noremat", 2, 0, 4096, True, 1024),
         HBMProfile("fast_ga4_noremat", 4, 0, 4096, True, 1024),
-        HBMProfile("bal_ga2_remat3_q2k_ce8k", 2, 3, 8192, True, 2048),
+        HBMProfile("fast_ga4_noremat_q2k", 4, 0, 4096, True, 2048),
+        HBMProfile("fast_ga4_noremat_q2k_ce8k", 4, 0, 8192, True, 2048),
+        HBMProfile("bal_ga2_remat3", 2, 3, 4096, True, 1024),
         HBMProfile("bal_ga2_remat2", 2, 2, 2048, True, 1024),
         HBMProfile("bal_ga4_remat2", 4, 2, 2048, True, 1024),
         HBMProfile("safe_baseline", base_grad_accum, 1, base_ce_chunk, True, 1024),
@@ -354,6 +354,58 @@ def _prune_old_checkpoints(ckpt_root: Path, keep_last: int = 2) -> None:
         shutil.rmtree(old_dir, ignore_errors=True)
 
 
+def _prune_old_hf_checkpoints(
+    remote_prefix: str,
+    hf_repo: str,
+    hf_token: str | None,
+    keep_last: int = 2,
+    api: Any | None = None,
+) -> list[str]:
+    """Prune older remote `step_*` checkpoint folders and squash HF LFS history."""
+    if api is None:
+        from huggingface_hub import HfApi
+
+        api = HfApi(token=hf_token)
+
+    entries = list(
+        api.list_repo_tree(
+            repo_id=hf_repo,
+            repo_type="dataset",
+            path_in_repo=remote_prefix,
+            recursive=False,
+        )
+    )
+    step_names: list[tuple[int, str]] = []
+    prefix_slash = f"{remote_prefix}/"
+    for item in entries:
+        raw_path = str(getattr(item, "path", ""))
+        name = raw_path[len(prefix_slash) :] if raw_path.startswith(prefix_slash) else raw_path
+        if name.startswith("step_") and "/" not in name:
+            try:
+                step_num = int(name.split("_", 1)[1])
+            except ValueError:
+                continue
+            step_names.append((step_num, name))
+
+    step_names.sort(key=lambda pair: pair[0])
+    if len(step_names) <= keep_last:
+        return []
+
+    to_delete = [name for _, name in step_names[:-keep_last]]
+    patterns = [f"{remote_prefix}/{name}/**" for name in to_delete]
+    api.delete_files(
+        delete_patterns=patterns,
+        repo_id=hf_repo,
+        repo_type="dataset",
+        commit_message=f"Prune {len(to_delete)} older {remote_prefix} checkpoints",
+    )
+    try:
+        api.super_squash_history(repo_id=hf_repo, repo_type="dataset", branch="main")
+    except Exception as exc:
+        print(f"[warn] HF super_squash_history skipped ({type(exc).__name__}: {exc})", flush=True)
+    return to_delete
+
+
 def _upload_dir_to_hf(local_dir: Path, remote_prefix: str, hf_repo: str, hf_token: str | None) -> None:
     from huggingface_hub import HfApi
 
@@ -463,7 +515,8 @@ def save_checkpoint_and_sync(
             _upload_dir_to_hf(step_dir, f"{remote_prefix}/step_{step:07d}", hf_repo, hf_token)
             from huggingface_hub import HfApi
 
-            HfApi(token=hf_token).upload_file(
+            api = HfApi(token=hf_token)
+            api.upload_file(
                 path_or_fileobj=str(meta_path),
                 path_in_repo=f"{remote_prefix}/latest_meta.json",
                 repo_id=hf_repo,
@@ -471,6 +524,16 @@ def save_checkpoint_and_sync(
             )
             if tag_name:
                 _upload_dir_to_hf(step_dir, f"checkpoints/{tag_name}", hf_repo, hf_token)
+            try:
+                _prune_old_hf_checkpoints(
+                    remote_prefix=remote_prefix,
+                    hf_repo=hf_repo,
+                    hf_token=hf_token,
+                    keep_last=2,
+                    api=api,
+                )
+            except Exception as exc:
+                print(f"[warn] Remote HF checkpoint prune skipped ({type(exc).__name__}: {exc})", flush=True)
 
         if uploader is not None and not wait_for_upload:
             uploader.submit(_sync_hf)

@@ -161,36 +161,24 @@ def _q_chunked_attention_jax(
                 mask = (kv_pos <= q_pos) & (q_seg == kv_seg)
 
                 qb_g = qb.reshape(bsz, ql, n_kv_heads, group_size, head_dim)
-                # Merge (group_size, q_len) so TPU MXU avoids padding tiny group_size=3.
-                qb_m = jnp.transpose(qb_g, (0, 2, 3, 1, 4)).reshape(
-                    bsz, n_kv_heads, group_size * ql, head_dim
-                )
-                kp_m = jnp.transpose(kp, (0, 2, 1, 3))
-                vp_m = jnp.transpose(vp, (0, 2, 1, 3))
                 scores = (
                     jnp.einsum(
-                        "bmqd,bmkd->bmqk",
-                        qb_m,
-                        kp_m,
+                        "bqmgd,bkmd->bmgqk",
+                        qb_g,
+                        kp,
                         preferred_element_type=jnp.float32,
                     )
                     * scale
                 )
-                scores_g = scores.reshape(bsz, n_kv_heads, group_size, ql, qe)
-                scores_g = jnp.where(mask, scores_g, -1e9)
-                probs_m = (
-                    jax.nn.softmax(scores_g, axis=-1)
-                    .astype(qb.dtype)
-                    .reshape(bsz, n_kv_heads, group_size * ql, qe)
-                )
-                out_m = jnp.einsum(
-                    "bmqk,bmkd->bmqd",
-                    probs_m,
-                    vp_m,
+                scores = jnp.where(mask, scores, -1e9)
+                probs = jax.nn.softmax(scores, axis=-1).astype(qb.dtype)
+                out_g = jnp.einsum(
+                    "bmgqk,bkmd->bqmgd",
+                    probs,
+                    vp,
                     preferred_element_type=jnp.float32,
                 ).astype(qb.dtype)
-                out_g = out_m.reshape(bsz, n_kv_heads, group_size, ql, head_dim)
-                return jnp.transpose(out_g, (0, 3, 1, 2, 4)).reshape(bsz, ql, n_heads, head_dim)
+                return out_g.reshape(bsz, ql, n_heads, head_dim)
 
             return _attend_chunk
 

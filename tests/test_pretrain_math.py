@@ -12,6 +12,7 @@ from archon.model.transformer import compute_segment_positions_np, q_chunked_att
 from archon.train.losses import chunked_cross_entropy_np
 from archon.train.pretrain import (
     HBMProfile,
+    _prune_old_hf_checkpoints,
     build_candidate_hbm_profiles,
     build_wsd_plan,
     compute_wsd_lr,
@@ -150,7 +151,7 @@ def test_hbm_profile_selector_budget_and_oom_fallback() -> None:
         base_grad_accum=4,
         base_ce_chunk=1024,
     )
-    assert profiles_4096[0].name == "fast_ga2_noremat_q2k_ce8k"
+    assert profiles_4096[0].name == "fast_ga2_noremat"
     assert profiles_4096[-1].name == "safe_baseline"
     assert all(128 % (p.grad_accum_steps * 8) == 0 for p in profiles_4096)
     assert all(p.ce_remat is True for p in profiles_4096)
@@ -167,9 +168,9 @@ def test_hbm_profile_selector_budget_and_oom_fallback() -> None:
     budget_bytes = int(14.5 * (1024**3))
 
     def _fake_probe(prof: HBMProfile) -> tuple[str, int]:
-        if prof.name == "fast_ga2_noremat_q2k_ce8k":
+        if prof.name == "fast_ga2_noremat":
             raise RuntimeError("RESOURCE_EXHAUSTED: Out of memory")
-        if prof.name == "fast_ga4_noremat_q2k_ce8k":
+        if prof.name == "fast_ga4_noremat":
             return ("compiled_over", int(15.2 * (1024**3)))
         return (f"compiled_{prof.name}", int(11.8 * (1024**3)))
 
@@ -184,13 +185,13 @@ def test_select_best_benchmarked_profile_picks_fastest_distinct_ga() -> None:
     budget_bytes = int(14.5 * (1024**3))
 
     def _fake_probe(prof: HBMProfile) -> tuple[str, int]:
-        if prof.name == "fast_ga2_noremat_q2k_ce8k":
+        if prof.name == "fast_ga2_noremat":
             raise RuntimeError("OOM")
         return (f"compiled_{prof.name}", int(12.0 * (1024**3)))
 
     timings = {
-        "fast_ga4_noremat_q2k_ce8k": 3.05,
-        "bal_ga2_remat3_q2k_ce8k": 2.75,
+        "fast_ga4_noremat": 3.29,
+        "bal_ga2_remat3": 2.95,
     }
     chosen, compiled, _ = select_best_benchmarked_profile(
         profiles,
@@ -199,8 +200,51 @@ def test_select_best_benchmarked_profile_picks_fastest_distinct_ga() -> None:
         budget_bytes,
         max_bench_candidates=2,
     )
-    assert chosen.name == "bal_ga2_remat3_q2k_ce8k"
-    assert compiled == "compiled_bal_ga2_remat3_q2k_ce8k"
+    assert chosen.name == "bal_ga2_remat3"
+    assert compiled == "compiled_bal_ga2_remat3"
+
+
+def test_prune_old_hf_checkpoints_keeps_latest_and_squashes() -> None:
+    class _Item:
+        def __init__(self, path: str) -> None:
+            self.path = path
+
+    class _FakeApi:
+        def __init__(self) -> None:
+            self.deleted: list[list[str]] = []
+            self.squashed = 0
+
+        def list_repo_tree(self, **_kwargs: object) -> list[_Item]:
+            return [
+                _Item("checkpoints/full-20b/latest_meta.json"),
+                _Item("checkpoints/full-20b/step_0000001"),
+                _Item("checkpoints/full-20b/step_0000345"),
+                _Item("checkpoints/full-20b/step_0001000"),
+                _Item("checkpoints/full-20b/step_0002344"),
+            ]
+
+        def delete_files(self, *, delete_patterns: list[str], **_kwargs: object) -> None:
+            self.deleted.append(delete_patterns)
+
+        def super_squash_history(self, **_kwargs: object) -> None:
+            self.squashed += 1
+
+    fake_api = _FakeApi()
+    pruned = _prune_old_hf_checkpoints(
+        remote_prefix="checkpoints/full-20b",
+        hf_repo="SubhamCrid/archon-artifacts",
+        hf_token="tok",
+        keep_last=2,
+        api=fake_api,
+    )
+    assert pruned == ["step_0000001", "step_0000345"]
+    assert fake_api.deleted == [
+        [
+            "checkpoints/full-20b/step_0000001/**",
+            "checkpoints/full-20b/step_0000345/**",
+        ]
+    ]
+    assert fake_api.squashed == 1
 
 
 def test_estimate_compiled_hbm_bytes_handles_none_and_alias() -> None:
