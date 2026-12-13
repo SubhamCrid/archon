@@ -151,7 +151,7 @@ def test_hbm_profile_selector_budget_and_oom_fallback() -> None:
         base_grad_accum=4,
         base_ce_chunk=1024,
     )
-    assert profiles_4096[0].name == "fast_ga2_noremat"
+    assert profiles_4096[0].name == "fast_ga4_noremat"
     assert profiles_4096[-1].name == "safe_baseline"
     assert all(128 % (p.grad_accum_steps * 8) == 0 for p in profiles_4096)
     assert all(p.ce_remat is True for p in profiles_4096)
@@ -168,9 +168,9 @@ def test_hbm_profile_selector_budget_and_oom_fallback() -> None:
     budget_bytes = int(14.5 * (1024**3))
 
     def _fake_probe(prof: HBMProfile) -> tuple[str, int]:
-        if prof.name == "fast_ga2_noremat":
-            raise RuntimeError("RESOURCE_EXHAUSTED: Out of memory")
         if prof.name == "fast_ga4_noremat":
+            raise RuntimeError("RESOURCE_EXHAUSTED: Out of memory")
+        if prof.name == "fast_ga2_noremat":
             return ("compiled_over", int(15.2 * (1024**3)))
         return (f"compiled_{prof.name}", int(11.8 * (1024**3)))
 
@@ -190,7 +190,8 @@ def test_select_best_benchmarked_profile_picks_fastest_distinct_ga() -> None:
         return (f"compiled_{prof.name}", int(12.0 * (1024**3)))
 
     timings = {
-        "fast_ga4_noremat": 3.29,
+        "fast_ga4_noremat": 3.30,
+        "fast_ga4_noremat_q2k": 4.05,
         "bal_ga2_remat3": 2.95,
     }
     chosen, compiled, _ = select_best_benchmarked_profile(

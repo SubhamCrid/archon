@@ -11,7 +11,7 @@ from pathlib import Path
 BOOTSTRAP_URL = "https://raw.githubusercontent.com/SubhamCrid/archon/main/scripts/kaggle_bootstrap.py"
 HF_REPO = os.environ.get("ARCHON_HF_REPO", "SubhamCrid/archon-artifacts")
 PRETRAIN_MODE = os.environ.get("ARCHON_PRETRAIN_MODE", "full-20b")  # "smoke", "pilot-3b", "full-20b"
-BENCH_PROFILES = os.environ.get("ARCHON_BENCH_PROFILES", "1") == "1"
+BENCH_PROFILES = os.environ.get("ARCHON_BENCH_PROFILES", "0") == "1"
 
 
 def _export_kaggle_secret(name: str) -> None:

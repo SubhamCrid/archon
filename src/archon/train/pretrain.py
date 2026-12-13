@@ -69,10 +69,10 @@ def build_candidate_hbm_profiles(
     base_grad_accum: int,
     base_ce_chunk: int,
 ) -> list[HBMProfile]:
-    """Return ordered HBM/speed profiles (`remat_n=0` with `q=1024, ce=4096` first)."""
+    """Return ordered HBM/speed profiles (`fast_ga4_noremat` proven fastest on TPU v5e-8)."""
     raw = [
-        HBMProfile("fast_ga2_noremat", 2, 0, 4096, True, 1024),
         HBMProfile("fast_ga4_noremat", 4, 0, 4096, True, 1024),
+        HBMProfile("fast_ga2_noremat", 2, 0, 4096, True, 1024),
         HBMProfile("fast_ga4_noremat_q2k", 4, 0, 4096, True, 2048),
         HBMProfile("fast_ga4_noremat_q2k_ce8k", 4, 0, 8192, True, 2048),
         HBMProfile("bal_ga2_remat3", 2, 3, 4096, True, 1024),
